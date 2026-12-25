@@ -1,0 +1,28 @@
+# Push a tag such as v0.5.0 to build the Mac app and attach it to a draft release.
+name: release
+on:
+  push:
+    tags: ["v*"]
+jobs:
+  mac:
+    permissions:
+      contents: write
+    strategy:
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - run: cargo test
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: desktop
+          tagName: ${{ github.ref_name }}
+          releaseName: City Grid ${{ github.ref_name }}
+          releaseDraft: true
+          args: --target ${{ matrix.target }}

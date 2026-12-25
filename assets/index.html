@@ -9,7 +9,8 @@
   .box { position:fixed; background:var(--panel); border:1px solid var(--line); padding:10px 12px }
   h1 { color:var(--pink); letter-spacing:.45em; font-size:16px; text-shadow:0 0 12px var(--pink) }
   h2 { color:var(--pink); letter-spacing:.25em; font-size:11px; margin:2px 0 6px }
-  #head { top:12px; left:12px }
+  #head { top:12px; left:12px; width:372px }
+  #layers, #tools { flex-wrap:wrap }
   #layers { margin-top:8px; display:flex; gap:6px }
   button { font:inherit; color:var(--cyan); background:none; border:1px solid var(--line); padding:2px 8px; cursor:pointer }
   button.on { background:#14384a; border-color:var(--cyan) }
@@ -20,10 +21,23 @@
   #keyform { margin-top:8px }
   #alarm { left:50%; top:14px; transform:translateX(-50%); border-color:var(--red); color:#fff; background:#3a0712ee; box-shadow:0 0 28px var(--red); cursor:pointer; z-index:3; text-align:center; white-space:pre; letter-spacing:.1em }
   #alarm[hidden] { display:none }
+  #time { left:364px; right:324px; bottom:46px; display:flex; gap:8px; align-items:center }
+  #slider { flex:1; min-width:60px; accent-color:var(--pink) }
+  #when { min-width:11em; text-align:right }
+  #when.past { color:var(--amber) }
+  #find { margin-top:6px; width:100% }
+  #found div { padding:3px 4px; cursor:pointer }
+  #found div:hover, #found div.first { background:#14384a }
+  #info { left:12px; top:200px; width:300px; white-space:pre-line; z-index:1 }
+  #info[hidden] { display:none }
+  #busy { left:50%; bottom:98px; transform:translateX(-50%); display:flex; gap:9px; align-items:center; white-space:nowrap; z-index:2; pointer-events:none }
+  #busy[hidden] { display:none }
+  #busy i { width:12px; height:12px; border:2px solid var(--line); border-top-color:var(--cyan); border-radius:50%; animation:spin .8s linear infinite }
+  @keyframes spin { to { transform:rotate(360deg) } }
   .row { padding:5px 0; border-bottom:1px solid #16223a; cursor:pointer }
   .row b { display:inline-block; width:3.2em }
   .dim { color:var(--dim) }
-  #sources { left:12px; bottom:56px; max-width:340px }
+  #sources { left:12px; bottom:46px; max-width:340px }
   .bad { color:var(--amber) }
   #chart { width:100%; height:110px; display:block }
   #ticker { left:0; right:0; bottom:0; height:34px; border-width:1px 0 0; overflow:hidden; white-space:nowrap; padding:7px 0 }
@@ -42,12 +56,20 @@
     <button class="on" data-l="weather">WEATHER</button>
     <button class="on" data-l="ships">SHIPS</button>
     <button class="on" data-l="fires">FIRES</button>
+    <button data-l="sea">SEA</button>
+    <button data-l="air">AIR</button>
+    <button class="on" data-l="night">NIGHT</button>
   </div>
   <div id="tools">
     <button id="reset">RESET VIEW</button>
     <button id="keys">KEYS</button>
+    <button id="mine">PLACES</button>
+    <button id="summary">SUMMARY</button>
+    <button id="tour">TOUR</button>
     <label class="dim">Greek alerts from M <select id="level"><option>3.0</option><option>3.5</option><option selected>4.0</option><option>4.5</option><option>5.0</option><option value="99">off</option></select></label>
   </div>
+  <input id="find" type="search" placeholder="search a city, island or country" autocomplete="off" spellcheck="false">
+  <div id="found"></div>
   <form id="keyform" hidden>
     <div class="dim">NASA FIRMS key, free by email from<br>firms.modaps.eosdis.nasa.gov/api/map_key</div>
     <input id="key" type="password" autocomplete="off" spellcheck="false" maxlength="64">
@@ -69,13 +91,23 @@
 <div id="sources" class="box"></div>
 <div id="ticker" class="box"><span id="tick">waiting for the first readings…</span></div>
 <div id="tip"></div>
+<div id="busy" class="box" role="status" hidden><i></i><span></span></div>
+<div id="info" class="box" hidden><button id="close" style="float:right">×</button><h2 id="infohead"></h2><div id="infotext"></div></div>
+<div id="time" class="box">
+  <button id="play">PLAY</button>
+  <input id="slider" type="range" min="-1440" max="0" value="0" step="2" aria-label="time, minutes before now">
+  <button id="live" class="on">LIVE</button>
+  <span id="when">now</span>
+</div>
 <div id="alarm" class="box" hidden></div>
 <script>
 'use strict';
 const $ = id => document.getElementById(id);
 const map = $('map'), g = map.getContext('2d');
-const show = { quakes:true, flights:true, weather:true, ships:true, fires:true };
+const show = { quakes:true, flights:true, weather:true, ships:true, fires:true, sea:false, air:false, night:true };
 let land = [], state = null, skew = 0, hits = [], focus = null;
+// Replay: the moment shown (null means live), its recording, and the picked thing.
+let past = null, tape = null, picked = null, places = [];
 const view = { lon:24.2, lat:38.3, zoom:1, tilt:.72 };
 
 const age = s => s < 90 ? Math.round(s) + 's' : s < 5400 ? Math.round(s/60) + 'm' : s < 129600 ? Math.round(s/3600) + 'h' : Math.round(s/86400) + 'd';
@@ -139,7 +171,7 @@ function drawWeather(list) {
     g.beginPath(); g.moveTo(x-dx/2, y-dy/2); g.lineTo(x+dx/2, y+dy/2); g.stroke();
     g.beginPath(); g.arc(x+dx/2, y+dy/2, 2.2, 0, 7); g.fillStyle = g.strokeStyle; g.fill();
     g.fillStyle = '#c3cdf0'; if (view.zoom > .5) g.fillText(`${w.name} ${Math.round(w.temp)}°`.trim(), x, y + 20);
-    hits.push({x, y, text:`${w.name || w.lat + ', ' + w.lon}\n${w.temp} °C · ${sky(w.code)}\nwind ${w.wind} km/h from ${compass(w.dir)}`});
+    hits.push({x, y, kind:'w', id:w.lat + ',' + w.lon, head:'WEATHER', text:`${w.name || w.lat + ', ' + w.lon}\n${w.temp} °C · ${sky(w.code)}\nwind ${w.wind} km/h from ${compass(w.dir)}`});
   }
 }
 const compass = d => ['N','NE','E','SE','S','SW','W','NW'][Math.round(d/45) % 8];
@@ -161,7 +193,7 @@ function drawQuakes(list, t) {
       g.beginPath(); g.ellipse(x, y, r + k*34, (r + k*34)*view.tilt, 0, 0, 7); g.stroke();
     }
     g.globalAlpha = 1;
-    hits.push({x, y, text:`M ${q.mag.toFixed(1)} · ${q.place}\n${new Date(q.time).toLocaleString()}\n${q.depth == null ? '' : 'depth ' + Math.round(q.depth) + ' km'}`});
+    hits.push({x, y, kind:'q', id:q.id, head:'EARTHQUAKE', text:`M ${q.mag.toFixed(1)} · ${q.place}\n${new Date(q.time).toLocaleString()}\n${q.depth == null ? '' : 'depth ' + Math.round(q.depth) + ' km'}`});
   }
 }
 
@@ -177,7 +209,7 @@ function drawFlights(list, t) {
     g.beginPath(); g.moveTo(gx, gy); g.lineTo(x, y); g.stroke();
     g.save(); g.translate(x, y); g.scale(1, view.tilt); g.rotate(a);
     g.fillStyle = '#ff2fc3'; g.beginPath(); g.moveTo(0,-7); g.lineTo(5,6); g.lineTo(0,3); g.lineTo(-5,6); g.closePath(); g.fill(); g.restore();
-    hits.push({x, y, text:`${f.call || f.id} · ${f.country}\n${f.alt == null ? '?' : Math.round(f.alt)} m · ${f.speed == null ? '?' : Math.round(f.speed*3.6)} km/h\n${dt > 30 ? 'position estimated, last seen ' + age(dt) + ' ago' : 'just seen'}`});
+    hits.push({x, y, kind:'f', id:f.id, head:'AIRCRAFT', more:'address ' + f.id, text:`${f.call || f.id}${f.country ? ' · ' + f.country : ''}\n${f.alt == null ? '?' : Math.round(f.alt)} m · ${f.speed == null ? '?' : Math.round(f.speed*3.6)} km/h\n${dt > 30 ? 'position estimated, ' + age(dt) + ' after a reading' : 'just seen'}`});
   }
 }
 
@@ -189,7 +221,7 @@ function drawShips(list) {
     // Under way: a pointed hull. Stopped: a dot.
     if ((s.speed ?? 0) > .5 && s.course != null) { g.moveTo(0,-6); g.lineTo(3,4); g.lineTo(-3,4); } else g.arc(0, 0, 2.2, 0, 7);
     g.fill(); g.restore();
-    hits.push({x, y, text:`${s.name || 'MMSI ' + s.id}\n${s.speed == null ? 'speed unknown' : s.speed.toFixed(1) + ' knots'}\nheard ${age(Math.max(0, nowS() - s.seen))} ago · ${s.source}`});
+    hits.push({x, y, kind:'s', id:s.id, head:'SHIP', more:'MMSI ' + s.id, text:`${s.name || 'MMSI ' + s.id}\n${s.speed == null ? 'speed unknown' : s.speed.toFixed(1) + ' knots'}\n${s.seen ? 'heard ' + age(Math.max(0, clockNow() - s.seen)) + ' ago · ' + s.source : 'recorded position'}`});
   }
 }
 
@@ -199,14 +231,10 @@ function drawFires(list) {
     const [x, y] = project(f.lon, f.lat), r = 4 + Math.min(Math.sqrt(f.power ?? 1), 6);
     g.globalAlpha = .3*flicker; g.fillStyle = '#ff7a1a'; g.beginPath(); g.arc(x, y, r*2, 0, 7); g.fill();
     g.globalAlpha = 1; g.fillStyle = '#ffb02e'; g.beginPath(); g.moveTo(x, y-r); g.lineTo(x+r*.7, y+r*.5); g.lineTo(x-r*.7, y+r*.5); g.fill();
-    hits.push({x, y, text:`heat detected by satellite\n${f.time ? new Date(f.time).toLocaleString() : ''}\n${f.power == null ? '' : f.power + ' MW radiative power'}\nmay be a fire, a flare or industry`});
+    hits.push({x, y, kind:'h', id:f.lat + ',' + f.lon, head:'HEAT SPOT', text:`heat detected by satellite\n${f.time ? new Date(f.time).toLocaleString() : ''}\n${f.power == null ? '' : f.power + ' MW radiative power'}\nmay be a fire, a flare or industry`});
   }
 }
 
-// A strong, recent earthquake raises a banner, once.
-let warned = [];
-try { warned = JSON.parse(localStorage.getItem('warned')) || []; } catch (e) {}
-try { const v = localStorage.getItem('level'); if (v) $('level').value = v; } catch (e) {}
 let sound = null;
 addEventListener('pointerdown', () => { sound ??= new AudioContext(); });
 function beep() {
@@ -217,18 +245,100 @@ function beep() {
     o.connect(v).connect(sound.destination); o.start(sound.currentTime + at); o.stop(sound.currentTime + at + .18);
   }
 }
-function alarm(list, t) {
-  const level = Number($('level').value);
-  const hit = list.find(q => q.mag >= level && t - Date.parse(q.time)/1000 < 1800 && !warned.includes(q.id));
-  if (!hit) return;
-  warned = [...warned, hit.id].slice(-100);
-  try { localStorage.setItem('warned', JSON.stringify(warned)); } catch (e) {}
-  const box = $('alarm');
-  box.textContent = `${state.demo ? 'DEMO · ' : ''}EARTHQUAKE M ${hit.mag.toFixed(1)}\n${hit.place}\n${age(Math.max(0, t - Date.parse(hit.time)/1000))} ago · click to view`;
-  box.hidden = false;
-  box.onclick = () => { box.hidden = true; focus = hit.id; view.lon = hit.lon; view.lat = hit.lat; view.zoom = Math.max(view.zoom, 2.2); moved(); };
-  beep();
+const clockNow = () => past ?? nowS();
+
+function drawTrail() {
+  if (!picked?.trail?.length) return;
+  g.strokeStyle = 'rgba(255,255,255,.7)'; g.lineWidth = 1.5; g.setLineDash([4, 3]); g.beginPath();
+  picked.trail.forEach(([lat, lon], i) => { const [x, y] = project(lon, lat); i ? g.lineTo(x, y) : g.moveTo(x, y); });
+  g.stroke(); g.setLineDash([]);
 }
+
+// The panel follows the picked thing while it is on screen.
+function info() {
+  $('info').hidden = !picked;
+  if (!picked) return;
+  const now = hits.find(h => h.kind === picked.kind && h.id === picked.id);
+  if (now) { picked.text = now.text; picked.x = now.x; picked.y = now.y;
+    g.strokeStyle = '#fff'; g.lineWidth = 1; g.beginPath(); g.arc(now.x, now.y, 11, 0, 7); g.stroke(); }
+  $('infohead').textContent = picked.head;
+  const trail = picked.kind === 'f' || picked.kind === 's'
+    ? (picked.trail?.length > 1 ? `\ndashed line: ${picked.trail.length} recorded positions` : '\nno trail recorded yet') : '';
+  const text = [picked.text.trim(), picked.more, now ? '' : '(not on screen at this moment)'].filter(Boolean).join('\n') + trail;
+  if ($('infotext').textContent !== text) $('infotext').textContent = text;
+}
+
+async function pick(hit) {
+  picked = hit && { ...hit };
+  if (picked && (picked.kind === 'f' || picked.kind === 's')) {
+    const chosen = picked;
+    chosen.trail = await (await fetch(`api/trail?kind=${chosen.kind}&id=${chosen.id}`)).json();
+  }
+}
+
+// Replay.
+let playing = null, asked = 0;
+async function show_at(minutes) {
+  const mine = ++asked;
+  $('slider').value = minutes;
+  past = minutes >= 0 ? null : nowS() + minutes*60;
+  $('live').classList.toggle('on', past === null);
+  $('when').classList.toggle('past', past !== null);
+  if (past === null) { tape = null; stop(); }
+  else {
+    const found = await (await fetch('api/at?t=' + Math.round(past))).json();
+    if (mine !== asked) return;
+    tape = found;
+  }
+  describe();
+  if (state) panels();
+}
+function describe() {
+  if (past === null) { $('when').textContent = 'now'; return; }
+  const at = new Date(past*1000).toLocaleString('en-GB', {timeZone:'Europe/Athens', weekday:'short', hour:'2-digit', minute:'2-digit'});
+  $('when').textContent = at + (tape ? '' : ' · no planes or ships recorded');
+}
+function stop() { clearInterval(playing); playing = null; $('play').textContent = 'PLAY'; }
+$('play').onclick = () => {
+  if (playing) return stop();
+  if (past === null) {
+    // Start from the oldest recording, or six hours back if there is none.
+    const from = state?.recorded_since ? Math.ceil((state.recorded_since - nowS())/60) : -360;
+    show_at(Math.max(-1440, Math.min(-10, from)));
+  }
+  $('play').textContent = 'PAUSE';
+  playing = setInterval(() => show_at(Math.min(0, Number($('slider').value) + 4)), 400);
+};
+$('slider').oninput = () => { stop(); show_at(Number($('slider').value)); };
+$('live').onclick = () => show_at(0);
+$('close').onclick = () => { picked = null; info(); };
+
+// Search, entirely from the list that came with the app.
+const plain = t => t.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+function matches(text) {
+  const q = plain(text.trim());
+  if (!q) return [];
+  const starts = [], holds = [];
+  for (const p of places) {
+    const n = plain(p[0]);
+    if (n.startsWith(q)) starts.push(p); else if (q.length > 2 && n.includes(q)) holds.push(p);
+  }
+  return [...starts, ...holds].slice(0, 6);
+}
+function go([name, lat, lon, zoom]) {
+  Object.assign(view, {lat, lon, zoom});
+  $('find').value = ''; $('found').replaceChildren(); $('find').blur(); moved();
+}
+$('find').oninput = () => {
+  $('found').replaceChildren(...matches($('find').value).map((p, i) => {
+    const row = el('div', p[0], i ? '' : 'first'); row.onclick = () => go(p); return row;
+  }));
+};
+$('find').onkeydown = e => {
+  if (e.key === 'Enter') { const [first] = matches($('find').value); if (first) go(first); }
+  if (e.key === 'Escape') { $('find').value = ''; $('found').replaceChildren(); }
+};
+fetch('places.json').then(r => r.json()).then(d => { places = d; });
 
 function frame() {
   const d = devicePixelRatio || 1;
@@ -236,13 +346,25 @@ function frame() {
   g.setTransform(d, 0, 0, d, 0, 0); g.clearRect(0, 0, innerWidth, innerHeight);
   hits = [];
   drawGrid(); drawLand();
+  window.under?.();
   if (state) {
-    const t = nowS();
-    if (show.weather && state.weather.data) drawWeather(state.weather.data);
-    if (show.ships && state.ships.data) drawShips(state.ships.data);
-    if (show.fires && state.fires.data) drawFires(state.fires.data);
-    if (show.quakes && state.quakes.data) drawQuakes(state.quakes.data, t);
-    if (show.flights && state.flights.data) drawFlights(state.flights.data, t);
+    const t = clockNow(), live = past === null;
+    drawTrail();
+    if (live) {
+      if (show.weather && state.weather.data) drawWeather(state.weather.data);
+      if (show.ships && state.ships.data) drawShips(state.ships.data);
+      if (show.fires && state.fires.data) drawFires(state.fires.data);
+    } else {
+      if (show.ships && tape) drawShips(tape.s.map(([id, name, lat, lon, course, speed]) => ({id, name, lat, lon, course, speed})));
+      if (show.fires && state.fires.data) drawFires(state.fires.data.filter(f => !f.time || Date.parse(f.time)/1000 <= t));
+    }
+    if (show.quakes && state.quakes.data) drawQuakes(state.quakes.data.filter(q => Date.parse(q.time)/1000 <= t), t);
+    if (show.flights) {
+      if (live && state.flights.data) drawFlights(state.flights.data, t);
+      if (!live && tape) drawFlights(tape.f.map(([id, call, lat, lon, track, alt, speed]) => ({id, call, lat, lon, track, alt, speed, seen:tape.t, country:''})), t);
+    }
+    window.over?.(live);
+    info();
   }
   setTimeout(() => requestAnimationFrame(frame), 33);
 }
@@ -263,7 +385,7 @@ function drawPower(p) {
 }
 
 function panels() {
-  const t = nowS(), all = state.quakes.data || [], box = seen();
+  const t = clockNow(), all = (state.quakes.data || []).filter(e => Date.parse(e.time)/1000 <= t), box = seen();
   const q = all.filter(e => within(box, e));
   const day = q.filter(e => t - Date.parse(e.time)/1000 < 86400);
   const list = $('list'); list.replaceChildren();
@@ -275,7 +397,6 @@ function panels() {
     row.onclick = () => { focus = e.id; view.lon = e.lon; view.lat = e.lat; view.zoom = Math.max(view.zoom, 2.2); moved(); };
     list.append(row);
   }
-  alarm(all.filter(e => within(GREECE, e)), t);
   drawPower(state.power);
   const src = $('sources'); src.replaceChildren();
   for (const [key, name, by] of [['quakes','Earthquakes','EMSC'], ['flights','Flights','OpenSky Network'], ['weather','Weather','Open-Meteo.com'], ['power','Power','ADMIE'], ['ships','Ships','Open Waters and its sources'], ['fires','Fires','NASA FIRMS']]) {
@@ -286,14 +407,15 @@ function panels() {
   }
   const words = [];
   if (state.demo) words.push('DEMO DATA');
+  if (past !== null) words.push('REPLAY');
   if (q.length) words.push(`${day.length} earthquakes in 24h`);
   if (day.length) { const big = day.reduce((a, b) => b.mag > a.mag ? b : a); words.push(`strongest M${big.mag.toFixed(1)} ${big.place}`); }
-  if (state.flights.data) words.push(`${state.flights.data.filter(p => within(box, p)).length} aircraft in view`);
-  const ships = (state.ships.data || []).filter(p => within(box, p)).length;
+  if (past === null && state.flights.data) words.push(`${state.flights.data.filter(p => within(box, p)).length} aircraft in view`);
+  const ships = (past === null && state.ships.data || []).filter(p => within(box, p)).length;
   if (ships) words.push(`${ships} ships in view`);
-  const fires = (state.fires.data || []).filter(p => within(box, p)).length;
+  const fires = (past === null && state.fires.data || []).filter(p => within(box, p)).length;
   if (fires) words.push(`${fires} heat spots in view (48h)`);
-  const wx = (state.weather.data || []).filter(p => within(box, p));
+  const wx = (past === null && state.weather.data || []).filter(p => within(box, p));
   if (wx && wx.length) {
     const gust = wx.reduce((a, b) => b.wind > a.wind ? b : a), hot = wx.reduce((a, b) => b.temp > a.temp ? b : a);
     const at = w => w.name || `${w.lat}, ${w.lon}`;
@@ -305,30 +427,46 @@ function panels() {
   $('clock').textContent = new Date().toLocaleString('en-GB', {timeZone:'Europe/Athens', weekday:'short', day:'numeric', month:'short', hour:'2-digit', minute:'2-digit'}) + ' Athens';
 }
 
-let timer = 0, busy = false;
+let timer = 0, busy = false, moves = 0, shownFor = 0;
+// Loading: the view changed and not every layer has answered for it yet.
+function loading() {
+  const waiting = state?.loading || [];
+  const asking = moves !== shownFor;
+  $('busy').hidden = past !== null || !(asking || waiting.length);
+  $('busy').lastChild.textContent = asking ? 'loading this area…' : 'loading ' + waiting.join(', ') + '…';
+}
 async function poll() {
   clearTimeout(timer);
   if (!busy) {
     busy = true;
+    const mine = moves;
     try {
-      const r = await fetch('api/state?area=' + seen().map(n => n.toFixed(2)).join(','));
+      const r = await fetch('api/state?area=' + seen().map(n => n.toFixed(2)).join(',') + '&want=' + ['sea','air'].filter(k => show[k]).join(','));
       state = await r.json();
       skew = state.now - Date.now()/1000;
       panels();
+      window.after?.();
+      shownFor = mine;
+      loading();
     } catch (e) { $('clock').textContent = 'lost contact with the engine'; }
     busy = false;
   }
-  timer = setTimeout(poll, 5000);
+  timer = setTimeout(poll, moves !== shownFor || state?.loading?.length ? 1000 : 5000);
 }
 // Ask again shortly after the map stops moving.
-const moved = () => { clearTimeout(timer); timer = setTimeout(poll, 700); };
+const moved = () => { moves++; loading(); clearTimeout(timer); timer = setTimeout(poll, 700); };
 
-for (const b of document.querySelectorAll('[data-l]')) b.onclick = () => { show[b.dataset.l] = b.classList.toggle('on'); };
+for (const b of document.querySelectorAll('[data-l]')) b.onclick = () => { show[b.dataset.l] = b.classList.toggle('on'); window.layers?.(); moved(); };
 $('reset').onclick = () => { Object.assign(view, {lon:24.2, lat:38.3, zoom:1, tilt:.72}); focus = null; moved(); };
 
 let drag = null;
-map.onpointerdown = e => { drag = [e.clientX, e.clientY]; map.setPointerCapture(e.pointerId); };
-map.onpointerup = () => { drag = null; moved(); };
+let pressed = null;
+const nearest = e => { let best = null, bd = 14; for (const h of hits) { const d = Math.hypot(h.x - e.clientX, h.y - e.clientY); if (d <= bd) { bd = d; best = h; } } return best; };
+map.onpointerdown = e => { drag = [e.clientX, e.clientY]; pressed = [e.clientX, e.clientY]; map.setPointerCapture(e.pointerId); };
+map.onpointerup = e => {
+  drag = null;
+  if (pressed && Math.hypot(e.clientX - pressed[0], e.clientY - pressed[1]) < 5) pick(nearest(e), e); else moved();
+};
 addEventListener('resize', moved);
 map.onpointermove = e => {
   const tip = $('tip');
@@ -341,8 +479,7 @@ map.onpointermove = e => {
     }
     tip.style.display = 'none'; return;
   }
-  let best = null, bd = 14;
-  for (const h of hits) { const d = Math.hypot(h.x - e.clientX, h.y - e.clientY); if (d <= bd) { bd = d; best = h; } }
+  const best = nearest(e);
   tip.style.display = best ? 'block' : 'none';
   if (best) { tip.textContent = best.text.trim(); tip.style.left = Math.min(e.clientX + 14, innerWidth - 260) + 'px'; tip.style.top = e.clientY + 14 + 'px'; }
 };
@@ -355,7 +492,6 @@ $('keyform').onsubmit = async e => {
   $('keymsg').textContent = await r.text();
   if (r.ok) $('key').value = '';
 };
-$('level').onchange = () => { try { localStorage.setItem('level', $('level').value); } catch (e) {} };
 
 fetch('land.json').then(r => r.json()).then(d => {
   // Each shape's own box, to skip the ones off screen.
@@ -366,3 +502,4 @@ fetch('land.json').then(r => r.json()).then(d => {
 });
 poll(); frame();
 </script>
+<script src="extra.js"></script>

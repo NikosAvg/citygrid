@@ -1,12 +1,13 @@
 [package]
 name = "citygrid-desktop"
-version = "0.3.0"
+version = "0.5.0"
 edition = "2021"
 license = "MIT"
 
 [dependencies]
 citygrid = { path = ".." }
-tauri = { version = "2" }
+tauri = { version = "2", features = [] }
+tauri-plugin-notification = "2"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

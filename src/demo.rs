@@ -16,7 +16,37 @@ pub fn ships() -> Vec<String> {
         .collect()
 }
 
-pub fn all(now: u64) -> [(&'static str, Value); 5] {
+/// Six hours of recordings, each step a little behind the live positions.
+pub fn history(engine: &crate::Engine, now: u64) {
+    let live: Value = serde_json::from_slice(&engine.handle("/api/state").body).unwrap_or_default();
+    let shift = |list: &Value, back: f64, heading: &str| {
+        let mut list = list.clone();
+        for item in list.as_array_mut().into_iter().flatten() {
+            let a = item[heading].as_f64().unwrap_or(0.0).to_radians();
+            let (lat, lon) = (item["lat"].as_f64().unwrap_or(0.0), item["lon"].as_f64().unwrap_or(0.0));
+            item["lat"] = json!(lat - a.cos() * back);
+            item["lon"] = json!(lon - a.sin() * back);
+        }
+        list
+    };
+    let mut record = engine.history.lock().unwrap();
+    for step in (0..=36u64).rev() {
+        let back = step as f64 * 0.04;
+        record.record(now - step * 600, &shift(&live["flights"]["data"], back, "track"), &shift(&live["ships"]["data"], back / 4.0, "course"));
+    }
+}
+
+pub fn all(now: u64) -> [(&'static str, Value); 7] {
+    let sea: Vec<Value> = crate::extra::sea_points(crate::area::GREECE)
+        .iter()
+        .enumerate()
+        .map(|(i, p)| json!({"lat": p.1, "lon": p.2, "wave_height": 0.3 + (i % 7) as f64 * 0.35, "wave_direction": (i * 37) % 360, "wave_period": 4 + i % 4, "sea_surface_temperature": 16}))
+        .collect();
+    let air: Vec<Value> = CITIES
+        .iter()
+        .enumerate()
+        .map(|(i, (name, lat, lon))| json!({"name": name, "lat": lat, "lon": lon, "european_aqi": 12 + (i * 17) % 80, "pm2_5": 6, "pm10": 11}))
+        .collect();
     let iso = |ago: u64| {
         let t = now - ago;
         format!("{}T{:02}:{:02}:{:02}Z", crate::date((t / 86_400) as i64), t / 3600 % 24, t / 60 % 60, t % 60)
@@ -60,6 +90,8 @@ pub fn all(now: u64) -> [(&'static str, Value); 5] {
         {"lat": 37.45, "lon": 22.05, "time": iso(30000), "confidence": "n", "power": 2.3}
     ]);
     [
+        ("sea", Value::Array(sea)),
+        ("air", Value::Array(air)),
         ("fires", fires),
         ("quakes", Value::Array(quakes)),
         ("flights", Value::Array(flights)),

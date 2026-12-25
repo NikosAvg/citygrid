@@ -3,8 +3,7 @@
 
 use serde_json::{json, Value};
 
-/// The box the map covers: south, west, north, east.
-pub const BOUNDS: (f64, f64, f64, f64) = (34.5, 19.0, 42.0, 30.0);
+use crate::area::Area;
 
 /// Places the weather is read for: name, latitude, longitude.
 pub const CITIES: [(&str, f64, f64); 12] = [
@@ -22,18 +21,36 @@ pub const CITIES: [(&str, f64, f64); 12] = [
     ("Rhodes", 36.43, 28.22),
 ];
 
-pub fn quake_url() -> String {
-    let (s, w, n, e) = BOUNDS;
+pub fn quake_url(area: Area) -> String {
+    let Area { south: s, west: w, north: n, east: e } = area;
     format!("https://www.seismicportal.eu/fdsnws/event/1/query?format=json&orderby=time&limit=200&minlat={s}&maxlat={n}&minlon={w}&maxlon={e}")
 }
 
-pub fn flight_url() -> String {
-    let (s, w, n, e) = BOUNDS;
+pub fn flight_url(area: Area) -> String {
+    let Area { south: s, west: w, north: n, east: e } = area;
     format!("https://opensky-network.org/api/states/all?lamin={s}&lomin={w}&lamax={n}&lomax={e}")
 }
 
-pub fn weather_url() -> String {
-    let join = |f: fn(&(&str, f64, f64)) -> f64| CITIES.iter().map(|c| f(c).to_string()).collect::<Vec<_>>().join(",");
+/// Where to read the weather: the Greek cities in view, or, away from them,
+/// an even spread of unnamed points over the area.
+pub fn places(area: Area) -> Vec<(String, f64, f64)> {
+    let inside: Vec<_> = CITIES
+        .iter()
+        .filter(|(_, lat, lon)| (area.south..=area.north).contains(lat) && (area.west..=area.east).contains(lon))
+        .map(|(name, lat, lon)| (name.to_string(), *lat, *lon))
+        .collect();
+    if inside.len() >= 3 {
+        return inside;
+    }
+    let step = |low: f64, high: f64, i: u32, of: u32| ((low + (high - low) * (f64::from(i) + 0.5) / f64::from(of)) * 100.0).round() / 100.0;
+    (0..3)
+        .flat_map(|row| (0..4).map(move |col| (row, col)))
+        .map(|(row, col)| (String::new(), step(area.south, area.north, row, 3), step(area.west, area.east, col, 4)))
+        .collect()
+}
+
+pub fn weather_url(places: &[(String, f64, f64)]) -> String {
+    let join = |f: fn(&(String, f64, f64)) -> f64| places.iter().map(|c| f(c).to_string()).collect::<Vec<_>>().join(",");
     format!(
         "https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}&current=temperature_2m,wind_speed_10m,wind_direction_10m,weather_code",
         join(|c| c.1),
@@ -43,8 +60,8 @@ pub fn weather_url() -> String {
 
 /// NASA FIRMS: satellite heat detections of the last day. The key is part of
 /// the address, so this address must never be shown or logged.
-pub fn fire_url(key: &str) -> String {
-    let (s, w, n, e) = BOUNDS;
+pub fn fire_url(key: &str, area: Area) -> String {
+    let Area { south: s, west: w, north: n, east: e } = area;
     format!("https://firms.modaps.eosdis.nasa.gov/api/area/csv/{key}/VIIRS_NOAA20_NRT/{w},{s},{e},{n}/2")
 }
 
@@ -102,6 +119,17 @@ pub fn quakes(body: &str) -> Result<Value, String> {
     Ok(Value::Array(out))
 }
 
+/// Adds the quakes of `more` that `list` lacks, newest first.
+pub fn merge(list: &mut Value, more: Value) {
+    let (Value::Array(list), Value::Array(more)) = (list, more) else { return };
+    for quake in more {
+        if !list.iter().any(|q| q["id"] == quake["id"]) {
+            list.push(quake);
+        }
+    }
+    list.sort_by(|a, b| b["time"].as_str().cmp(&a["time"].as_str()));
+}
+
 /// OpenSky state vectors, which are arrays addressed by position.
 pub fn flights(body: &str) -> Result<Value, String> {
     let root: Value = serde_json::from_str(body).map_err(|e| format!("unreadable answer: {e}"))?;
@@ -131,10 +159,10 @@ pub fn flights(body: &str) -> Result<Value, String> {
 }
 
 /// Open-Meteo answers with a list, one entry per place, in the order asked.
-pub fn weather(body: &str) -> Result<Value, String> {
+pub fn weather(body: &str, places: &[(String, f64, f64)]) -> Result<Value, String> {
     let root: Value = serde_json::from_str(body).map_err(|e| format!("unreadable answer: {e}"))?;
     let list = root.as_array().ok_or("no weather list in the answer")?;
-    let out: Vec<Value> = CITIES
+    let out: Vec<Value> = places
         .iter()
         .zip(list)
         .filter(|(_, w)| w["current"]["temperature_2m"].is_number())
@@ -194,10 +222,19 @@ mod tests {
     }
 
     #[test]
+    fn spreads_weather_points_away_from_greece() {
+        assert_eq!(places(crate::area::GREECE).len(), CITIES.len());
+        let japan = places(Area { south: 30.0, west: 130.0, north: 40.0, east: 145.0 });
+        assert_eq!(japan.len(), 12);
+        assert!(japan.iter().all(|p| p.0.is_empty() && p.1 > 30.0 && p.2 < 145.0));
+    }
+
+    #[test]
     fn matches_weather_to_places_in_order() {
         let body = r#"[{"current":{"temperature_2m":14.5,"wind_speed_10m":20,"wind_direction_10m":90,"weather_code":3}},
                        {"current":{"temperature_2m":9}}]"#;
-        let w = weather(body).unwrap();
+        let places = places(crate::area::GREECE);
+        let w = weather(body, &places).unwrap();
         assert_eq!(w[0]["name"], "Athens");
         assert_eq!(w[1]["name"], "Thessaloniki");
         assert_eq!(w[1]["temp"], 9);

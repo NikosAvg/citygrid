@@ -1,11 +1,13 @@
 //! City Grid's engine: one thread per feed keeps the latest answer, and the
 //! page asks for all of it at once.
 
+pub mod area;
 mod demo;
 pub mod feeds;
 pub mod power;
 pub mod ships;
 
+use area::{Area, GREECE};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -39,6 +41,8 @@ pub struct Engine {
     /// Set when the NASA key changes, to fetch without waiting.
     new_key: Arc<AtomicBool>,
     fleet: Arc<Mutex<ships::Fleet>>,
+    /// What the feeds are asked about; follows the map.
+    area: Arc<Mutex<Area>>,
 }
 
 fn firms_key(home: &std::path::Path) -> Option<String> {
@@ -116,15 +120,26 @@ fn get(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, Failed> {
     Ok(body)
 }
 
-fn fetch(agent: &ureq::Agent, name: &str, home: &std::path::Path) -> Result<Value, Failed> {
+fn fetch(agent: &ureq::Agent, name: &str, home: &std::path::Path, area: Area) -> Result<Value, Failed> {
     let text = |url: &str| get(agent, url).map(|b| String::from_utf8_lossy(&b).into_owned());
     Ok(match name {
-        "quakes" => feeds::quakes(&text(&feeds::quake_url())?)?,
-        "flights" => feeds::flights(&text(&feeds::flight_url())?)?,
-        "weather" => feeds::weather(&text(&feeds::weather_url())?)?,
+        "quakes" => {
+            let mut list = feeds::quakes(&text(&feeds::quake_url(area))?)?;
+            // Alerts are about Greece, wherever the map happens to be.
+            if !area.contains(&GREECE) {
+                let home = feeds::quakes(&text(&feeds::quake_url(GREECE))?)?;
+                feeds::merge(&mut list, home);
+            }
+            list
+        }
+        "flights" => feeds::flights(&text(&feeds::flight_url(area))?)?,
+        "weather" => {
+            let places = feeds::places(area);
+            feeds::weather(&text(&feeds::weather_url(&places))?, &places)?
+        }
         "fires" => {
             let key = firms_key(home).ok_or_else(|| "needs a free NASA key (press KEYS)".to_string())?;
-            feeds::fires(&text(&feeds::fire_url(&key))?)?
+            feeds::fires(&text(&feeds::fire_url(&key, area))?)?
         }
         _ => {
             let today = (now() / 86_400) as i64;
@@ -143,6 +158,7 @@ impl Engine {
             home: Arc::new(options.data.clone()),
             new_key: Default::default(),
             fleet: Default::default(),
+            area: Arc::new(Mutex::new(GREECE)),
         };
         if options.demo {
             let mut feeds = engine.feeds.lock().unwrap();
@@ -174,10 +190,15 @@ impl Engine {
             .user_agent(concat!("citygrid/", env!("CARGO_PKG_VERSION")))
             .build();
         let mut next = 0;
+        let mut asked = 0;
+        let mut served = GREECE;
+        // The soonest a moved map may cause a new request.
+        let gap = if name == "flights" { 60 } else { 8 };
         if let Some(saved) = std::fs::read(&cache).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
             let at = saved["at"].as_u64().unwrap_or(0);
             // Restarting the app must not spend the daily flight allowance again.
             next = at + every;
+            asked = at;
             self.feeds.lock().unwrap().insert(name, Feed { data: saved["data"].clone(), at, error: None });
         }
         loop {
@@ -188,11 +209,19 @@ impl Engine {
                     self.feeds.lock().unwrap().remove(name);
                 }
             }
+            let area = *self.area.lock().unwrap();
+            if area != served && name != "power" {
+                served = area;
+                next = asked + gap;
+            }
             // Flights cost credits, so they are only fetched while someone is looking.
             let watched = name != "flights" || now().saturating_sub(self.last_look.load(Ordering::Relaxed)) < 120;
             if now() >= next && watched {
-                next = now() + every;
-                match fetch(&agent, name, &self.home) {
+                asked = now();
+                // A bigger area costs more OpenSky credits, so wait longer.
+                let every = if name == "flights" { every * area.flight_credits().max(2) / 2 } else { every };
+                next = asked + every;
+                match fetch(&agent, name, &self.home, area) {
                     Ok(data) => {
                         let at = now();
                         let _ = std::fs::write(&cache, json!({ "at": at, "data": data }).to_string());
@@ -250,8 +279,13 @@ impl Engine {
             _ => Ok(()),
         }
         .map_err(|e| e.to_string())?;
-        socket.send(Message::text(ships::SUBSCRIBE)).map_err(|e| format!("could not subscribe: {e}"))?;
+        let mut served: Option<Area> = None;
         while self.watched() {
+            let area = *self.area.lock().unwrap();
+            if served != Some(area) {
+                socket.send(Message::text(ships::subscribe(area))).map_err(|e| format!("could not subscribe: {e}"))?;
+                served = Some(area);
+            }
             match socket.read() {
                 Ok(Message::Text(frame)) => match self.take(&frame) {
                     ships::Took::Position => {
@@ -309,17 +343,29 @@ impl Engine {
         let list = self.fleet.lock().map(|mut f| f.list(now())).unwrap_or_default();
         out.insert("ships".into(), json!({ "data": list, "at": ships.at, "error": ships.error }));
         out.insert("has_firms_key".into(), json!(firms_key(&self.home).is_some()));
+        let a = *self.area.lock().unwrap();
+        out.insert("area".into(), json!([a.south, a.west, a.north, a.east]));
         out.insert("now".into(), json!(now()));
         out.insert("demo".into(), json!(self.demo));
         Value::Object(out)
     }
 
+    fn look_at(&self, view: Area) {
+        let mut area = self.area.lock().unwrap();
+        if let Some(next) = area.follow(view) {
+            *area = next;
+        }
+    }
+
     pub fn handle(&self, url: &str) -> Answer {
-        let path = url.split('?').next().unwrap_or("/");
+        let (path, query) = url.split_once('?').unwrap_or((url, ""));
         let (status, kind, body) = match path {
             "/" | "/index.html" => (200, "text/html; charset=utf-8", PAGE.as_bytes().to_vec()),
             "/land.json" => (200, "application/json", LAND.as_bytes().to_vec()),
             "/api/state" => {
+                if let Some(view) = query.strip_prefix("area=").and_then(Area::parse) {
+                    self.look_at(view);
+                }
                 self.last_look.store(now(), Ordering::Relaxed);
                 (200, "application/json", self.state().to_string().into_bytes())
             }

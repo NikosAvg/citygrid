@@ -6,8 +6,11 @@ use std::collections::HashMap;
 
 pub const URL: &str = "wss://ais.openwaters.io/v1/stream";
 
-/// South, west, north, east: Greek waters, kept inside the size limit.
-pub const SUBSCRIBE: &str = r#"{"type":"subscribe","bbox":[[34.8,19.2,41.5,29.1]],"snapshot":true}"#;
+/// The message that asks for an area. Sending another replaces it.
+pub fn subscribe(area: crate::area::Area) -> String {
+    let a = area.for_ships();
+    json!({"type": "subscribe", "bbox": [[a.south, a.west, a.north, a.east]], "snapshot": true}).to_string()
+}
 
 /// A ship not heard from for this long is dropped.
 const KEEP: u64 = 20 * 60;

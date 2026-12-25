@@ -46,7 +46,7 @@
   <div id="tools">
     <button id="reset">RESET VIEW</button>
     <button id="keys">KEYS</button>
-    <label class="dim">alert from M <select id="level"><option>3.0</option><option>3.5</option><option selected>4.0</option><option>4.5</option><option>5.0</option><option value="99">off</option></select></label>
+    <label class="dim">Greek alerts from M <select id="level"><option>3.0</option><option>3.5</option><option selected>4.0</option><option>4.5</option><option>5.0</option><option value="99">off</option></select></label>
   </div>
   <form id="keyform" hidden>
     <div class="dim">NASA FIRMS key, free by email from<br>firms.modaps.eosdis.nasa.gov/api/map_key</div>
@@ -57,7 +57,7 @@
 </div>
 <div id="side">
   <div class="box" style="position:static">
-    <h2>POWER GRID</h2>
+    <h2>POWER GRID · GREECE</h2>
     <div id="powerText" class="dim">waiting for ADMIE…</div>
     <canvas id="chart"></canvas>
   </div>
@@ -89,6 +89,15 @@ function project(lon, lat, height = 0) {
   return [innerWidth/2 - 100 + (lon-view.lon)*s*.78, innerHeight/2 - (lat-view.lat)*s*view.tilt*1.28 + 8 - height*view.zoom];
 }
 
+// The part of the world on screen: south, west, north, east.
+function seen() {
+  const s = scale(), cx = innerWidth/2 - 100, cy = innerHeight/2 + 8;
+  const lon = x => view.lon + (x - cx)/(s*.78), lat = y => view.lat - (y - cy)/(s*view.tilt*1.28);
+  return [Math.max(lat(innerHeight), -85), Math.max(lon(0), -180), Math.min(lat(0), 85), Math.min(lon(innerWidth), 180)];
+}
+const within = ([s, w, n, e], p) => p.lat >= s && p.lat <= n && p.lon >= w && p.lon <= e;
+const GREECE = [34.5, 19, 42, 30];
+
 function outline(ring, drop) {
   g.beginPath();
   ring.forEach(([lon, lat], i) => { const [x, y] = project(lon, lat); i ? g.lineTo(x, y+drop) : g.moveTo(x, y+drop); });
@@ -97,14 +106,16 @@ function outline(ring, drop) {
 
 function drawLand() {
   g.lineJoin = 'round';
-  for (const {g:greek, p} of land) if (!greek) {
+  const [s, w, n, e] = seen();
+  const near = land.filter(({box}) => box[0] <= n && box[2] >= s && box[1] <= e && box[3] >= w);
+  for (const {g:greek, p} of near) if (!greek) {
     outline(p, 0); g.fillStyle = '#0a0d1a'; g.fill(); g.strokeStyle = '#1a2440'; g.lineWidth = 1; g.stroke();
   }
   // Stacked copies give the country some thickness.
-  for (let d = 9; d > 0; d -= 3) for (const {g:greek, p} of land) if (greek) {
+  for (let d = 9; d > 0; d -= 3) for (const {g:greek, p} of near) if (greek) {
     outline(p, d*view.zoom); g.strokeStyle = 'rgba(255,47,195,.16)'; g.lineWidth = 1; g.stroke();
   }
-  for (const {g:greek, p} of land) if (greek) {
+  for (const {g:greek, p} of near) if (greek) {
     outline(p, 0); g.fillStyle = '#10203a'; g.fill(); g.strokeStyle = 'rgba(110,231,245,.75)'; g.lineWidth = 1; g.stroke();
   }
 }
@@ -112,8 +123,9 @@ function drawLand() {
 function drawGrid() {
   g.strokeStyle = 'rgba(80,120,200,.09)'; g.lineWidth = 1;
   const line = (a, b) => { g.beginPath(); g.moveTo(...project(...a)); g.lineTo(...project(...b)); g.stroke(); };
-  for (let lon = 16; lon <= 32; lon++) line([lon, 32], [lon, 44]);
-  for (let lat = 32; lat <= 44; lat++) line([16, lat], [32, lat]);
+  const [s, w, n, e] = seen(), step = e - w > 60 ? 10 : e - w > 25 ? 5 : 1;
+  for (let lon = Math.floor(w/step)*step; lon <= e; lon += step) line([lon, s], [lon, n]);
+  for (let lat = Math.floor(s/step)*step; lat <= n; lat += step) line([w, lat], [e, lat]);
 }
 
 function drawWeather(list) {
@@ -126,8 +138,8 @@ function drawWeather(list) {
     g.strokeStyle = w.wind >= 39 ? '#ffc14d' : '#9fb4ff'; g.lineWidth = 1.5;
     g.beginPath(); g.moveTo(x-dx/2, y-dy/2); g.lineTo(x+dx/2, y+dy/2); g.stroke();
     g.beginPath(); g.arc(x+dx/2, y+dy/2, 2.2, 0, 7); g.fillStyle = g.strokeStyle; g.fill();
-    g.fillStyle = '#c3cdf0'; g.fillText(`${w.name} ${Math.round(w.temp)}°`, x, y + 20);
-    hits.push({x, y, text:`${w.name}\n${w.temp} °C · ${sky(w.code)}\nwind ${w.wind} km/h from ${compass(w.dir)}`});
+    g.fillStyle = '#c3cdf0'; if (view.zoom > .5) g.fillText(`${w.name} ${Math.round(w.temp)}°`.trim(), x, y + 20);
+    hits.push({x, y, text:`${w.name || w.lat + ', ' + w.lon}\n${w.temp} °C · ${sky(w.code)}\nwind ${w.wind} km/h from ${compass(w.dir)}`});
   }
 }
 const compass = d => ['N','NE','E','SE','S','SW','W','NW'][Math.round(d/45) % 8];
@@ -214,7 +226,7 @@ function alarm(list, t) {
   const box = $('alarm');
   box.textContent = `${state.demo ? 'DEMO · ' : ''}EARTHQUAKE M ${hit.mag.toFixed(1)}\n${hit.place}\n${age(Math.max(0, t - Date.parse(hit.time)/1000))} ago · click to view`;
   box.hidden = false;
-  box.onclick = () => { box.hidden = true; focus = hit.id; view.lon = hit.lon; view.lat = hit.lat; view.zoom = Math.max(view.zoom, 2.2); };
+  box.onclick = () => { box.hidden = true; focus = hit.id; view.lon = hit.lon; view.lat = hit.lat; view.zoom = Math.max(view.zoom, 2.2); moved(); };
   beep();
 }
 
@@ -251,18 +263,19 @@ function drawPower(p) {
 }
 
 function panels() {
-  const t = nowS(), q = state.quakes.data || [];
+  const t = nowS(), all = state.quakes.data || [], box = seen();
+  const q = all.filter(e => within(box, e));
   const day = q.filter(e => t - Date.parse(e.time)/1000 < 86400);
   const list = $('list'); list.replaceChildren();
-  if (!q.length) list.textContent = state.quakes.error ? 'no data: ' + state.quakes.error : 'waiting…';
+  if (!q.length) list.textContent = state.quakes.error ? 'no data: ' + state.quakes.error : all.length ? 'none reported in this view' : 'waiting…';
   for (const e of q.slice(0, 40)) {
     const row = el('div', '', 'row'), mag = el('b', 'M' + e.mag.toFixed(1));
     mag.style.color = quakeColor(e.mag);
     row.append(mag, el('span', e.place), el('div', age(Math.max(0, t - Date.parse(e.time)/1000)) + ' ago', 'dim'));
-    row.onclick = () => { focus = e.id; view.lon = e.lon; view.lat = e.lat; view.zoom = Math.max(view.zoom, 2.2); };
+    row.onclick = () => { focus = e.id; view.lon = e.lon; view.lat = e.lat; view.zoom = Math.max(view.zoom, 2.2); moved(); };
     list.append(row);
   }
-  alarm(q, t);
+  alarm(all.filter(e => within(GREECE, e)), t);
   drawPower(state.power);
   const src = $('sources'); src.replaceChildren();
   for (const [key, name, by] of [['quakes','Earthquakes','EMSC'], ['flights','Flights','OpenSky Network'], ['weather','Weather','Open-Meteo.com'], ['power','Power','ADMIE'], ['ships','Ships','Open Waters and its sources'], ['fires','Fires','NASA FIRMS']]) {
@@ -275,13 +288,16 @@ function panels() {
   if (state.demo) words.push('DEMO DATA');
   if (q.length) words.push(`${day.length} earthquakes in 24h`);
   if (day.length) { const big = day.reduce((a, b) => b.mag > a.mag ? b : a); words.push(`strongest M${big.mag.toFixed(1)} ${big.place}`); }
-  if (state.flights.data) words.push(`${state.flights.data.length} aircraft airborne in the map area`);
-  if (state.ships.data?.length) words.push(`${state.ships.data.length} ships heard`);
-  if (state.fires.data?.length) words.push(`${state.fires.data.length} heat spots in 48h`);
-  const wx = state.weather.data;
+  if (state.flights.data) words.push(`${state.flights.data.filter(p => within(box, p)).length} aircraft in view`);
+  const ships = (state.ships.data || []).filter(p => within(box, p)).length;
+  if (ships) words.push(`${ships} ships in view`);
+  const fires = (state.fires.data || []).filter(p => within(box, p)).length;
+  if (fires) words.push(`${fires} heat spots in view (48h)`);
+  const wx = (state.weather.data || []).filter(p => within(box, p));
   if (wx && wx.length) {
     const gust = wx.reduce((a, b) => b.wind > a.wind ? b : a), hot = wx.reduce((a, b) => b.temp > a.temp ? b : a);
-    words.push(`windiest ${gust.name} ${Math.round(gust.wind)} km/h`, `warmest ${hot.name} ${Math.round(hot.temp)}°`);
+    const at = w => w.name || `${w.lat}, ${w.lon}`;
+    words.push(`windiest ${at(gust)} ${Math.round(gust.wind)} km/h`, `warmest ${at(hot)} ${Math.round(hot.temp)}°`);
   }
   const text = words.join('   ///   ') || 'waiting for the first readings…';
   // Rewriting the line restarts the scroll, so only do it when it changes.
@@ -289,28 +305,40 @@ function panels() {
   $('clock').textContent = new Date().toLocaleString('en-GB', {timeZone:'Europe/Athens', weekday:'short', day:'numeric', month:'short', hour:'2-digit', minute:'2-digit'}) + ' Athens';
 }
 
+let timer = 0, busy = false;
 async function poll() {
-  try {
-    const r = await fetch('api/state');
-    state = await r.json();
-    skew = state.now - Date.now()/1000;
-    panels();
-  } catch (e) { $('clock').textContent = 'lost contact with the engine'; }
-  setTimeout(poll, 5000);
+  clearTimeout(timer);
+  if (!busy) {
+    busy = true;
+    try {
+      const r = await fetch('api/state?area=' + seen().map(n => n.toFixed(2)).join(','));
+      state = await r.json();
+      skew = state.now - Date.now()/1000;
+      panels();
+    } catch (e) { $('clock').textContent = 'lost contact with the engine'; }
+    busy = false;
+  }
+  timer = setTimeout(poll, 5000);
 }
+// Ask again shortly after the map stops moving.
+const moved = () => { clearTimeout(timer); timer = setTimeout(poll, 700); };
 
 for (const b of document.querySelectorAll('[data-l]')) b.onclick = () => { show[b.dataset.l] = b.classList.toggle('on'); };
-$('reset').onclick = () => { Object.assign(view, {lon:24.2, lat:38.3, zoom:1, tilt:.72}); focus = null; };
+$('reset').onclick = () => { Object.assign(view, {lon:24.2, lat:38.3, zoom:1, tilt:.72}); focus = null; moved(); };
 
 let drag = null;
 map.onpointerdown = e => { drag = [e.clientX, e.clientY]; map.setPointerCapture(e.pointerId); };
-map.onpointerup = () => drag = null;
+map.onpointerup = () => { drag = null; moved(); };
+addEventListener('resize', moved);
 map.onpointermove = e => {
   const tip = $('tip');
   if (drag) {
     const dx = e.clientX - drag[0], dy = e.clientY - drag[1]; drag = [e.clientX, e.clientY];
     if (e.shiftKey) view.tilt = Math.min(1, Math.max(.35, view.tilt - dy/300));
-    else { view.lon -= dx/(scale()*.78); view.lat += dy/(scale()*view.tilt*1.28); }
+    else {
+      view.lon = Math.min(180, Math.max(-180, view.lon - dx/(scale()*.78)));
+      view.lat = Math.min(72, Math.max(-60, view.lat + dy/(scale()*view.tilt*1.28)));
+    }
     tip.style.display = 'none'; return;
   }
   let best = null, bd = 14;
@@ -318,7 +346,7 @@ map.onpointermove = e => {
   tip.style.display = best ? 'block' : 'none';
   if (best) { tip.textContent = best.text.trim(); tip.style.left = Math.min(e.clientX + 14, innerWidth - 260) + 'px'; tip.style.top = e.clientY + 14 + 'px'; }
 };
-map.onwheel = e => { e.preventDefault(); view.zoom = Math.min(8, Math.max(.6, view.zoom * Math.exp(-e.deltaY/600))); };
+map.onwheel = e => { e.preventDefault(); view.zoom = Math.min(8, Math.max(.12, view.zoom * Math.exp(-e.deltaY/600))); moved(); };
 
 $('keys').onclick = () => { $('keyform').hidden = !$('keyform').hidden; };
 $('keyform').onsubmit = async e => {
@@ -329,6 +357,12 @@ $('keyform').onsubmit = async e => {
 };
 $('level').onchange = () => { try { localStorage.setItem('level', $('level').value); } catch (e) {} };
 
-fetch('land.json').then(r => r.json()).then(d => { land = d; });
+fetch('land.json').then(r => r.json()).then(d => {
+  // Each shape's own box, to skip the ones off screen.
+  land = d.map(c => {
+    const lons = c.p.map(p => p[0]), lats = c.p.map(p => p[1]);
+    return {...c, box: [Math.min(...lats), Math.min(...lons), Math.max(...lats), Math.max(...lons)]};
+  });
+});
 poll(); frame();
 </script>

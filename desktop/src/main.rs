@@ -16,7 +16,7 @@ fn main() {
             let answer = if request.method() == http::Method::POST {
                 engine.post(request.uri().path(), request.body())
             } else {
-                engine.handle(request.uri().path())
+                engine.handle(request.uri().path_and_query().map_or("/", |p| p.as_str()))
             };
             http::Response::builder()
                 .status(answer.status)

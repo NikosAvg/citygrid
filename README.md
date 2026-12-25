@@ -2,7 +2,23 @@
 
 A live control room for Greece: earthquakes, flights, ships, fires, weather and wind, and grid load on one screen.
 
-## Run
+![City Grid](docs/images/main.png)
+
+*Screenshots use made-up demo data.*
+
+**[Download for Mac](../../releases/latest)** · **[User guide](docs/GUIDE.md)**
+
+## Install on a Mac
+
+1. Open the [latest release](../../releases/latest) and download the `.dmg`: `aarch64` for Apple Silicon (M1 and later), `x64` for Intel.
+2. Open it and drag City Grid to Applications.
+3. The app is not notarised by Apple, so the first launch is blocked. Press **Open Anyway** in *System Settings → Privacy & Security*, or run:
+
+```sh
+xattr -cr "/Applications/City Grid.app"
+```
+
+## Build it yourself
 
     cargo run --release              # in the browser, http://127.0.0.1:7979
     cargo run --release -- --demo    # made-up data, no connection needed

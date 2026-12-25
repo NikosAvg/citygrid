@@ -41,6 +41,41 @@ pub fn weather_url() -> String {
     )
 }
 
+/// NASA FIRMS: satellite heat detections of the last day. The key is part of
+/// the address, so this address must never be shown or logged.
+pub fn fire_url(key: &str) -> String {
+    let (s, w, n, e) = BOUNDS;
+    format!("https://firms.modaps.eosdis.nasa.gov/api/area/csv/{key}/VIIRS_NOAA20_NRT/{w},{s},{e},{n}/2")
+}
+
+/// The answer is CSV; columns are found by their names.
+pub fn fires(body: &str) -> Result<Value, String> {
+    let mut lines = body.lines();
+    let head: Vec<&str> = lines.next().unwrap_or("").split(',').map(str::trim).collect();
+    let column = |name: &str| head.iter().position(|h| *h == name);
+    let (Some(lat), Some(lon)) = (column("latitude"), column("longitude")) else {
+        return Err("NASA did not send fire data; check the key".into());
+    };
+    let (date, time, confidence, frp) = (column("acq_date"), column("acq_time"), column("confidence"), column("frp"));
+    let out = lines
+        .filter_map(|line| {
+            let cells: Vec<&str> = line.split(',').collect();
+            let text = |i: Option<usize>| i.and_then(|i| cells.get(i)).map(|c| c.trim()).unwrap_or("");
+            // Times are UTC as HHMM, without leading zeros.
+            let hhmm = format!("{:0>4}", text(time));
+            let when = (hhmm.len() == 4 && hhmm.is_ascii()).then(|| format!("{}T{}:{}:00Z", text(date), &hhmm[..2], &hhmm[2..]));
+            Some(json!({
+                "lat": text(Some(lat)).parse::<f64>().ok()?,
+                "lon": text(Some(lon)).parse::<f64>().ok()?,
+                "time": when,
+                "confidence": text(confidence),
+                "power": text(frp).parse::<f64>().ok(),
+            }))
+        })
+        .collect();
+    Ok(Value::Array(out))
+}
+
 /// EMSC GeoJSON. Property names are matched without regard to case.
 pub fn quakes(body: &str) -> Result<Value, String> {
     let root: Value = serde_json::from_str(body).map_err(|e| format!("unreadable answer: {e}"))?;
@@ -146,6 +181,16 @@ mod tests {
         assert_eq!(f[0]["track"], 45.0);
         assert!(flights(r#"{"time":1,"states":null}"#).unwrap().as_array().unwrap().is_empty());
         assert!(flights("<html>").is_err());
+    }
+
+    #[test]
+    fn reads_fires_by_column_name() {
+        let csv = "latitude,longitude,bright_ti4,acq_date,acq_time,confidence,frp\n38.5,23.1,330,2026-12-25,47,n,4.2\nbad,row\n";
+        let f = fires(csv).unwrap();
+        assert_eq!(f.as_array().unwrap().len(), 1);
+        assert_eq!(f[0]["time"], "2026-12-25T00:47:00Z");
+        assert_eq!(f[0]["power"], 4.2);
+        assert!(fires("Invalid MAP_KEY.").is_err());
     }
 
     #[test]

@@ -15,10 +15,15 @@
   button.on { background:#14384a; border-color:var(--cyan) }
   #side { position:fixed; z-index:1; top:12px; right:12px; bottom:56px; width:300px; display:flex; flex-direction:column; gap:12px }
   #quakes { overflow-y:auto; flex:1; min-height:0 }
+  #tools { margin-top:6px; display:flex; gap:6px; align-items:center }
+  select, input { font:inherit; color:var(--cyan); background:#0a0e1c; border:1px solid var(--line); padding:2px 4px }
+  #keyform { margin-top:8px }
+  #alarm { left:50%; top:14px; transform:translateX(-50%); border-color:var(--red); color:#fff; background:#3a0712ee; box-shadow:0 0 28px var(--red); cursor:pointer; z-index:3; text-align:center; white-space:pre; letter-spacing:.1em }
+  #alarm[hidden] { display:none }
   .row { padding:5px 0; border-bottom:1px solid #16223a; cursor:pointer }
   .row b { display:inline-block; width:3.2em }
   .dim { color:var(--dim) }
-  #sources { left:12px; bottom:56px; max-width:330px }
+  #sources { left:12px; bottom:56px; max-width:340px }
   .bad { color:var(--amber) }
   #chart { width:100%; height:110px; display:block }
   #ticker { left:0; right:0; bottom:0; height:34px; border-width:1px 0 0; overflow:hidden; white-space:nowrap; padding:7px 0 }
@@ -35,8 +40,20 @@
     <button class="on" data-l="quakes">QUAKES</button>
     <button class="on" data-l="flights">FLIGHTS</button>
     <button class="on" data-l="weather">WEATHER</button>
-    <button id="reset">RESET VIEW</button>
+    <button class="on" data-l="ships">SHIPS</button>
+    <button class="on" data-l="fires">FIRES</button>
   </div>
+  <div id="tools">
+    <button id="reset">RESET VIEW</button>
+    <button id="keys">KEYS</button>
+    <label class="dim">alert from M <select id="level"><option>3.0</option><option>3.5</option><option selected>4.0</option><option>4.5</option><option>5.0</option><option value="99">off</option></select></label>
+  </div>
+  <form id="keyform" hidden>
+    <div class="dim">NASA FIRMS key, free by email from<br>firms.modaps.eosdis.nasa.gov/api/map_key</div>
+    <input id="key" type="password" autocomplete="off" spellcheck="false" maxlength="64">
+    <button>SAVE</button>
+    <div id="keymsg" class="dim">Save an empty box to remove the key.</div>
+  </form>
 </div>
 <div id="side">
   <div class="box" style="position:static">
@@ -52,11 +69,12 @@
 <div id="sources" class="box"></div>
 <div id="ticker" class="box"><span id="tick">waiting for the first readings…</span></div>
 <div id="tip"></div>
+<div id="alarm" class="box" hidden></div>
 <script>
 'use strict';
 const $ = id => document.getElementById(id);
 const map = $('map'), g = map.getContext('2d');
-const show = { quakes:true, flights:true, weather:true };
+const show = { quakes:true, flights:true, weather:true, ships:true, fires:true };
 let land = [], state = null, skew = 0, hits = [], focus = null;
 const view = { lon:24.2, lat:38.3, zoom:1, tilt:.72 };
 
@@ -151,6 +169,55 @@ function drawFlights(list, t) {
   }
 }
 
+function drawShips(list) {
+  for (const s of list) {
+    const [x, y] = project(s.lon, s.lat);
+    g.save(); g.translate(x, y); g.scale(1, view.tilt); g.rotate((s.course ?? 0) * Math.PI/180);
+    g.fillStyle = '#4dffb0'; g.beginPath();
+    // Under way: a pointed hull. Stopped: a dot.
+    if ((s.speed ?? 0) > .5 && s.course != null) { g.moveTo(0,-6); g.lineTo(3,4); g.lineTo(-3,4); } else g.arc(0, 0, 2.2, 0, 7);
+    g.fill(); g.restore();
+    hits.push({x, y, text:`${s.name || 'MMSI ' + s.id}\n${s.speed == null ? 'speed unknown' : s.speed.toFixed(1) + ' knots'}\nheard ${age(Math.max(0, nowS() - s.seen))} ago · ${s.source}`});
+  }
+}
+
+function drawFires(list) {
+  const flicker = .75 + .25*Math.sin(performance.now()/130);
+  for (const f of list) {
+    const [x, y] = project(f.lon, f.lat), r = 4 + Math.min(Math.sqrt(f.power ?? 1), 6);
+    g.globalAlpha = .3*flicker; g.fillStyle = '#ff7a1a'; g.beginPath(); g.arc(x, y, r*2, 0, 7); g.fill();
+    g.globalAlpha = 1; g.fillStyle = '#ffb02e'; g.beginPath(); g.moveTo(x, y-r); g.lineTo(x+r*.7, y+r*.5); g.lineTo(x-r*.7, y+r*.5); g.fill();
+    hits.push({x, y, text:`heat detected by satellite\n${f.time ? new Date(f.time).toLocaleString() : ''}\n${f.power == null ? '' : f.power + ' MW radiative power'}\nmay be a fire, a flare or industry`});
+  }
+}
+
+// A strong, recent earthquake raises a banner, once.
+let warned = [];
+try { warned = JSON.parse(localStorage.getItem('warned')) || []; } catch (e) {}
+try { const v = localStorage.getItem('level'); if (v) $('level').value = v; } catch (e) {}
+let sound = null;
+addEventListener('pointerdown', () => { sound ??= new AudioContext(); });
+function beep() {
+  if (!sound) return;
+  for (const at of [0, .35, .7]) {
+    const o = sound.createOscillator(), v = sound.createGain();
+    o.type = 'square'; o.frequency.value = 880; v.gain.value = .06;
+    o.connect(v).connect(sound.destination); o.start(sound.currentTime + at); o.stop(sound.currentTime + at + .18);
+  }
+}
+function alarm(list, t) {
+  const level = Number($('level').value);
+  const hit = list.find(q => q.mag >= level && t - Date.parse(q.time)/1000 < 1800 && !warned.includes(q.id));
+  if (!hit) return;
+  warned = [...warned, hit.id].slice(-100);
+  try { localStorage.setItem('warned', JSON.stringify(warned)); } catch (e) {}
+  const box = $('alarm');
+  box.textContent = `${state.demo ? 'DEMO · ' : ''}EARTHQUAKE M ${hit.mag.toFixed(1)}\n${hit.place}\n${age(Math.max(0, t - Date.parse(hit.time)/1000))} ago · click to view`;
+  box.hidden = false;
+  box.onclick = () => { box.hidden = true; focus = hit.id; view.lon = hit.lon; view.lat = hit.lat; view.zoom = Math.max(view.zoom, 2.2); };
+  beep();
+}
+
 function frame() {
   const d = devicePixelRatio || 1;
   if (map.width !== innerWidth*d || map.height !== innerHeight*d) { map.width = innerWidth*d; map.height = innerHeight*d; }
@@ -160,6 +227,8 @@ function frame() {
   if (state) {
     const t = nowS();
     if (show.weather && state.weather.data) drawWeather(state.weather.data);
+    if (show.ships && state.ships.data) drawShips(state.ships.data);
+    if (show.fires && state.fires.data) drawFires(state.fires.data);
     if (show.quakes && state.quakes.data) drawQuakes(state.quakes.data, t);
     if (show.flights && state.flights.data) drawFlights(state.flights.data, t);
   }
@@ -193,9 +262,10 @@ function panels() {
     row.onclick = () => { focus = e.id; view.lon = e.lon; view.lat = e.lat; view.zoom = Math.max(view.zoom, 2.2); };
     list.append(row);
   }
+  alarm(q, t);
   drawPower(state.power);
   const src = $('sources'); src.replaceChildren();
-  for (const [key, name, by] of [['quakes','Earthquakes','EMSC'], ['flights','Flights','OpenSky Network'], ['weather','Weather','Open-Meteo.com'], ['power','Power','ADMIE']]) {
+  for (const [key, name, by] of [['quakes','Earthquakes','EMSC'], ['flights','Flights','OpenSky Network'], ['weather','Weather','Open-Meteo.com'], ['power','Power','ADMIE'], ['ships','Ships','Open Waters and its sources'], ['fires','Fires','NASA FIRMS']]) {
     const f = state[key];
     const when = f.at ? 'updated ' + age(Math.max(0, t - f.at)) + ' ago' : 'no data yet';
     src.append(el('div', `${name} · ${by} · ${state.demo ? 'demo data' : when}`, f.error ? 'bad' : 'dim'));
@@ -206,6 +276,8 @@ function panels() {
   if (q.length) words.push(`${day.length} earthquakes in 24h`);
   if (day.length) { const big = day.reduce((a, b) => b.mag > a.mag ? b : a); words.push(`strongest M${big.mag.toFixed(1)} ${big.place}`); }
   if (state.flights.data) words.push(`${state.flights.data.length} aircraft airborne in the map area`);
+  if (state.ships.data?.length) words.push(`${state.ships.data.length} ships heard`);
+  if (state.fires.data?.length) words.push(`${state.fires.data.length} heat spots in 48h`);
   const wx = state.weather.data;
   if (wx && wx.length) {
     const gust = wx.reduce((a, b) => b.wind > a.wind ? b : a), hot = wx.reduce((a, b) => b.temp > a.temp ? b : a);
@@ -247,6 +319,15 @@ map.onpointermove = e => {
   if (best) { tip.textContent = best.text.trim(); tip.style.left = Math.min(e.clientX + 14, innerWidth - 260) + 'px'; tip.style.top = e.clientY + 14 + 'px'; }
 };
 map.onwheel = e => { e.preventDefault(); view.zoom = Math.min(8, Math.max(.6, view.zoom * Math.exp(-e.deltaY/600))); };
+
+$('keys').onclick = () => { $('keyform').hidden = !$('keyform').hidden; };
+$('keyform').onsubmit = async e => {
+  e.preventDefault();
+  const r = await fetch('api/keys', { method:'POST', headers:{'X-CityGrid':'1'}, body: JSON.stringify({ firms: $('key').value }) });
+  $('keymsg').textContent = await r.text();
+  if (r.ok) $('key').value = '';
+};
+$('level').onchange = () => { try { localStorage.setItem('level', $('level').value); } catch (e) {} };
 
 fetch('land.json').then(r => r.json()).then(d => { land = d; });
 poll(); frame();

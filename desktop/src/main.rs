@@ -12,7 +12,12 @@ fn main() {
     let served = engine.clone();
     tauri::Builder::default()
         .register_uri_scheme_protocol("citygrid", move |_context, request| {
-            let answer = served.wait().handle(request.uri().path());
+            let engine = served.wait();
+            let answer = if request.method() == http::Method::POST {
+                engine.post(request.uri().path(), request.body())
+            } else {
+                engine.handle(request.uri().path())
+            };
             http::Response::builder()
                 .status(answer.status)
                 .header("Content-Type", answer.kind)

@@ -4,12 +4,13 @@
 mod demo;
 pub mod feeds;
 pub mod power;
+pub mod ships;
 
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -18,7 +19,7 @@ const LAND: &str = include_str!("../assets/land.json");
 
 /// Seconds between requests. OpenSky allows 400 credits a day without an
 /// account and this box costs 2, so flights are asked for every 8 minutes.
-const EVERY: [(&str, u64); 4] = [("quakes", 60), ("flights", 480), ("weather", 900), ("power", 3600)];
+const EVERY: [(&str, u64); 5] = [("quakes", 60), ("flights", 480), ("weather", 900), ("power", 3600), ("fires", 900)];
 
 #[derive(Default, Clone)]
 struct Feed {
@@ -33,6 +34,26 @@ pub struct Engine {
     feeds: Arc<Mutex<BTreeMap<&'static str, Feed>>>,
     last_look: Arc<AtomicU64>,
     demo: bool,
+    /// Where the keys and cached answers live.
+    home: Arc<PathBuf>,
+    /// Set when the NASA key changes, to fetch without waiting.
+    new_key: Arc<AtomicBool>,
+    fleet: Arc<Mutex<ships::Fleet>>,
+}
+
+fn firms_key(home: &std::path::Path) -> Option<String> {
+    let saved: Value = serde_json::from_slice(&std::fs::read(home.join("keys.json")).ok()?).ok()?;
+    saved["firms"].as_str().map(str::to_owned)
+}
+
+/// Writes a file only its owner can read.
+fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+    open.open(path)?.write_all(text.as_bytes())
 }
 
 pub struct Options {
@@ -95,12 +116,16 @@ fn get(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, Failed> {
     Ok(body)
 }
 
-fn fetch(agent: &ureq::Agent, name: &str) -> Result<Value, Failed> {
+fn fetch(agent: &ureq::Agent, name: &str, home: &std::path::Path) -> Result<Value, Failed> {
     let text = |url: &str| get(agent, url).map(|b| String::from_utf8_lossy(&b).into_owned());
     Ok(match name {
         "quakes" => feeds::quakes(&text(&feeds::quake_url())?)?,
         "flights" => feeds::flights(&text(&feeds::flight_url())?)?,
         "weather" => feeds::weather(&text(&feeds::weather_url())?)?,
+        "fires" => {
+            let key = firms_key(home).ok_or_else(|| "needs a free NASA key (press KEYS)".to_string())?;
+            feeds::fires(&text(&feeds::fire_url(&key))?)?
+        }
         _ => {
             let today = (now() / 86_400) as i64;
             let (file, day) = power::newest(&text(&power::list_url(&date(today - 5), &date(today)))?)?;
@@ -115,6 +140,9 @@ impl Engine {
             feeds: Default::default(),
             last_look: Arc::new(AtomicU64::new(now())),
             demo: options.demo,
+            home: Arc::new(options.data.clone()),
+            new_key: Default::default(),
+            fleet: Default::default(),
         };
         if options.demo {
             let mut feeds = engine.feeds.lock().unwrap();
@@ -122,6 +150,11 @@ impl Engine {
                 feeds.insert(name, Feed { data, at: now(), error: None });
             }
             drop(feeds);
+            let mut fleet = engine.fleet.lock().unwrap();
+            for frame in demo::ships() {
+                fleet.take(&frame, now());
+            }
+            drop(fleet);
             return engine;
         }
         let _ = std::fs::create_dir_all(&options.data);
@@ -130,6 +163,8 @@ impl Engine {
             let cache = options.data.join(format!("{name}.json"));
             std::thread::spawn(move || engine.run(name, every, cache));
         }
+        let sailing = engine.clone();
+        std::thread::spawn(move || sailing.sail());
         engine
     }
 
@@ -146,11 +181,18 @@ impl Engine {
             self.feeds.lock().unwrap().insert(name, Feed { data: saved["data"].clone(), at, error: None });
         }
         loop {
+            if name == "fires" && self.new_key.swap(false, Ordering::Relaxed) {
+                next = 0;
+                if firms_key(&self.home).is_none() {
+                    let _ = std::fs::remove_file(&cache);
+                    self.feeds.lock().unwrap().remove(name);
+                }
+            }
             // Flights cost credits, so they are only fetched while someone is looking.
             let watched = name != "flights" || now().saturating_sub(self.last_look.load(Ordering::Relaxed)) < 120;
             if now() >= next && watched {
                 next = now() + every;
-                match fetch(&agent, name) {
+                match fetch(&agent, name, &self.home) {
                     Ok(data) => {
                         let at = now();
                         let _ = std::fs::write(&cache, json!({ "at": at, "data": data }).to_string());
@@ -166,6 +208,96 @@ impl Engine {
         }
     }
 
+    fn watched(&self) -> bool {
+        now().saturating_sub(self.last_look.load(Ordering::Relaxed)) < 120
+    }
+
+    fn ship_error(&self, message: Option<String>) {
+        self.feeds.lock().unwrap().entry("ships").or_default().error = message;
+    }
+
+    /// Holds the ship stream open while someone is looking.
+    fn sail(&self) {
+        let mut wait = 5;
+        loop {
+            if !self.watched() {
+                std::thread::sleep(Duration::from_secs(2));
+                continue;
+            }
+            match self.listen() {
+                Ok(()) => wait = 5,
+                Err(message) => {
+                    self.ship_error(Some(message));
+                    std::thread::sleep(Duration::from_secs(wait));
+                    wait = (wait * 2).min(300);
+                }
+            }
+        }
+    }
+
+    fn take(&self, frame: &str) -> ships::Took {
+        self.fleet.lock().unwrap().take(frame, now())
+    }
+
+    fn listen(&self) -> Result<(), String> {
+        use tungstenite::{stream::MaybeTlsStream, Error, Message};
+        let (mut socket, _) = tungstenite::connect(ships::URL).map_err(|e| format!("could not connect: {e}"))?;
+        // Wake up now and then even if the sea is silent.
+        let timeout = Some(Duration::from_secs(20));
+        match socket.get_ref() {
+            MaybeTlsStream::Plain(s) => s.set_read_timeout(timeout),
+            MaybeTlsStream::Rustls(s) => s.sock.set_read_timeout(timeout),
+            _ => Ok(()),
+        }
+        .map_err(|e| e.to_string())?;
+        socket.send(Message::text(ships::SUBSCRIBE)).map_err(|e| format!("could not subscribe: {e}"))?;
+        while self.watched() {
+            match socket.read() {
+                Ok(Message::Text(frame)) => match self.take(&frame) {
+                    ships::Took::Position => {
+                        let mut feeds = self.feeds.lock().unwrap();
+                        let feed = feeds.entry("ships").or_default();
+                        feed.at = now();
+                        feed.error = None;
+                    }
+                    ships::Took::Refused(why) => return Err(why),
+                    ships::Took::Other => {}
+                },
+                Ok(Message::Close(_)) => return Err("the stream closed the connection".into()),
+                Ok(_) => {}
+                Err(Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                    socket.send(Message::Ping(Default::default())).map_err(|e| format!("connection lost: {e}"))?;
+                }
+                Err(e) => return Err(format!("connection lost: {e}")),
+            }
+        }
+        let _ = socket.close(None);
+        Ok(())
+    }
+
+    /// Saves or (with an empty text) removes the NASA key.
+    pub fn post(&self, url: &str, body: &[u8]) -> Answer {
+        let answer = |status, text: &str| Answer { status, kind: "text/plain", body: text.as_bytes().to_vec() };
+        if url.split('?').next() != Some("/api/keys") {
+            return answer(404, "not found");
+        }
+        if self.demo {
+            return answer(400, "keys are not saved in demo mode");
+        }
+        let Ok(value) = serde_json::from_slice::<Value>(body) else { return answer(400, "unreadable request") };
+        let key = value["firms"].as_str().unwrap_or("").trim();
+        if key.len() > 64 || !key.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return answer(400, "a NASA key is only letters and digits");
+        }
+        let _ = std::fs::create_dir_all(&*self.home);
+        let saved = if key.is_empty() { json!({}) } else { json!({ "firms": key }) };
+        if write_private(&self.home.join("keys.json"), &saved.to_string()).is_err() {
+            return answer(500, "could not save the key");
+        }
+        self.new_key.store(true, Ordering::Relaxed);
+        answer(200, "saved")
+    }
+
     fn state(&self) -> Value {
         let feeds = self.feeds.lock().unwrap();
         let mut out = serde_json::Map::new();
@@ -173,6 +305,10 @@ impl Engine {
             let feed = feeds.get(name).cloned().unwrap_or_default();
             out.insert(name.into(), json!({ "data": feed.data, "at": feed.at, "error": feed.error, "every": every }));
         }
+        let ships = feeds.get("ships").cloned().unwrap_or_default();
+        let list = self.fleet.lock().map(|mut f| f.list(now())).unwrap_or_default();
+        out.insert("ships".into(), json!({ "data": list, "at": ships.at, "error": ships.error }));
+        out.insert("has_firms_key".into(), json!(firms_key(&self.home).is_some()));
         out.insert("now".into(), json!(now()));
         out.insert("demo".into(), json!(self.demo));
         Value::Object(out)
@@ -202,6 +338,21 @@ mod tests {
         assert_eq!(date(0), "1970-01-01");
         assert_eq!(date(20_812), "2026-12-25");
         assert_eq!(date(19_782), "2024-02-29");
+    }
+
+    #[test]
+    fn saves_and_removes_the_key_without_giving_it_back() {
+        let home = std::env::temp_dir().join(format!("citygrid-test-{}", std::process::id()));
+        let mut engine = Engine::start(Options { data: home.clone(), demo: true });
+        engine.demo = false;
+        assert_eq!(engine.post("/api/keys", br#"{"firms":"../etc"}"#).status, 400);
+        assert_eq!(engine.post("/api/keys", br#"{"firms":"abc123SECRET"}"#).status, 200);
+        assert_eq!(firms_key(&home).as_deref(), Some("abc123SECRET"));
+        let page = String::from_utf8(engine.handle("/api/state").body).unwrap();
+        assert!(page.contains("\"has_firms_key\":true") && !page.contains("SECRET"));
+        assert_eq!(engine.post("/api/keys", br#"{"firms":""}"#).status, 200);
+        assert!(firms_key(&home).is_none());
+        let _ = std::fs::remove_dir_all(home);
     }
 
     #[test]

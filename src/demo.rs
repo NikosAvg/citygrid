@@ -3,7 +3,20 @@
 use crate::feeds::CITIES;
 use serde_json::{json, Value};
 
-pub fn all(now: u64) -> [(&'static str, Value); 4] {
+pub fn ships() -> Vec<String> {
+    (0..45)
+        .map(|i| {
+            let f = f64::from(i);
+            let (lat, lon) = [(37.7, 23.5), (39.7, 19.8), (35.6, 25.0), (40.3, 23.6), (38.3, 21.2)][i as usize % 5];
+            json!({"type": "event", "mmsi": 239_000_000 + i, "msg_type": "PositionReport",
+                   "lat": lat + (f * 0.37) % 0.5 - 0.25, "lon": lon + (f * 0.53) % 0.8 - 0.4,
+                   "source": "demo", "message": {"Sog": (f * 3.0) % 20.0, "Cog": (f * 71.0) % 360.0, "Name": format!("DEMO SHIP {i}")}})
+            .to_string()
+        })
+        .collect()
+}
+
+pub fn all(now: u64) -> [(&'static str, Value); 5] {
     let iso = |ago: u64| {
         let t = now - ago;
         format!("{}T{:02}:{:02}:{:02}Z", crate::date((t / 86_400) as i64), t / 3600 % 24, t / 60 % 60, t % 60)
@@ -41,7 +54,13 @@ pub fn all(now: u64) -> [(&'static str, Value); 4] {
         .iter()
         .map(|h| f64::from(*h) * 100.0)
         .collect();
+    let fires = json!([
+        {"lat": 38.62, "lon": 23.55, "time": iso(5400), "confidence": "n", "power": 6.1},
+        {"lat": 38.64, "lon": 23.57, "time": iso(5400), "confidence": "h", "power": 14.0},
+        {"lat": 37.45, "lon": 22.05, "time": iso(30000), "confidence": "n", "power": 2.3}
+    ]);
     [
+        ("fires", fires),
         ("quakes", Value::Array(quakes)),
         ("flights", Value::Array(flights)),
         ("weather", Value::Array(weather)),

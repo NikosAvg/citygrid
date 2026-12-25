@@ -16,7 +16,7 @@ fn main() {
     };
     let engine = Engine::start(Options { data: "data".into(), demo });
     println!("City Grid: http://127.0.0.1:{port}");
-    for request in server.incoming_requests() {
+    for mut request in server.incoming_requests() {
         // Refuse other host names, so another web site cannot read through DNS tricks.
         let local = request.headers().iter().any(|h| {
             h.field.equiv("Host") && {
@@ -25,7 +25,18 @@ fn main() {
             }
         });
         let response = if local {
-            let answer = engine.handle(request.url());
+            let answer = if *request.method() == tiny_http::Method::Post {
+                // Another web site cannot send this header without permission we never give.
+                if request.headers().iter().any(|h| h.field.equiv("X-CityGrid")) {
+                    let mut body = Vec::new();
+                    let _ = std::io::Read::read_to_end(&mut std::io::Read::take(request.as_reader(), 4096), &mut body);
+                    engine.post(request.url(), &body)
+                } else {
+                    citygrid::Answer { status: 403, kind: "text/plain", body: b"forbidden".to_vec() }
+                }
+            } else {
+                engine.handle(request.url())
+            };
             let header = tiny_http::Header::from_bytes("Content-Type", answer.kind).expect("static header");
             tiny_http::Response::from_data(answer.body).with_status_code(answer.status).with_header(header)
         } else {

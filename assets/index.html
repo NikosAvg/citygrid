@@ -1,0 +1,253 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>City Grid</title>
+<style>
+  :root { --bg:#05060d; --panel:#0a0e1ccc; --line:#1f3f58; --cyan:#6ee7f5; --pink:#ff2fc3; --red:#ff3b5c; --amber:#ffc14d; --dim:#7884a8; }
+  * { box-sizing:border-box; margin:0; padding:0 }
+  body { background:var(--bg); color:#e8efff; font:12px/1.45 ui-monospace,Menlo,monospace; overflow:hidden; height:100vh }
+  canvas#map { position:fixed; inset:0; width:100%; height:100%; cursor:grab }
+  .box { position:fixed; background:var(--panel); border:1px solid var(--line); padding:10px 12px }
+  h1 { color:var(--pink); letter-spacing:.45em; font-size:16px; text-shadow:0 0 12px var(--pink) }
+  h2 { color:var(--pink); letter-spacing:.25em; font-size:11px; margin:2px 0 6px }
+  #head { top:12px; left:12px }
+  #layers { margin-top:8px; display:flex; gap:6px }
+  button { font:inherit; color:var(--cyan); background:none; border:1px solid var(--line); padding:2px 8px; cursor:pointer }
+  button.on { background:#14384a; border-color:var(--cyan) }
+  #side { position:fixed; z-index:1; top:12px; right:12px; bottom:56px; width:300px; display:flex; flex-direction:column; gap:12px }
+  #quakes { overflow-y:auto; flex:1; min-height:0 }
+  .row { padding:5px 0; border-bottom:1px solid #16223a; cursor:pointer }
+  .row b { display:inline-block; width:3.2em }
+  .dim { color:var(--dim) }
+  #sources { left:12px; bottom:56px; max-width:330px }
+  .bad { color:var(--amber) }
+  #chart { width:100%; height:110px; display:block }
+  #ticker { left:0; right:0; bottom:0; height:34px; border-width:1px 0 0; overflow:hidden; white-space:nowrap; padding:7px 0 }
+  #ticker span { display:inline-block; padding-left:100%; animation:run 60s linear infinite; color:var(--cyan) }
+  @keyframes run { to { transform:translateX(-100%) } }
+  #tip { position:fixed; pointer-events:none; background:#0a0e1cf2; border:1px solid var(--cyan); padding:6px 9px; display:none; white-space:pre; z-index:2 }
+  @media (prefers-reduced-motion: reduce) { #ticker span { animation:none; padding-left:12px } }
+</style>
+<canvas id="map"></canvas>
+<div id="head" class="box">
+  <h1>CITY GRID</h1>
+  <div id="clock" class="dim">connecting…</div>
+  <div id="layers">
+    <button class="on" data-l="quakes">QUAKES</button>
+    <button class="on" data-l="flights">FLIGHTS</button>
+    <button class="on" data-l="weather">WEATHER</button>
+    <button id="reset">RESET VIEW</button>
+  </div>
+</div>
+<div id="side">
+  <div class="box" style="position:static">
+    <h2>POWER GRID</h2>
+    <div id="powerText" class="dim">waiting for ADMIE…</div>
+    <canvas id="chart"></canvas>
+  </div>
+  <div class="box" id="quakes" style="position:static">
+    <h2>EARTHQUAKES</h2>
+    <div id="list" class="dim">waiting…</div>
+  </div>
+</div>
+<div id="sources" class="box"></div>
+<div id="ticker" class="box"><span id="tick">waiting for the first readings…</span></div>
+<div id="tip"></div>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const map = $('map'), g = map.getContext('2d');
+const show = { quakes:true, flights:true, weather:true };
+let land = [], state = null, skew = 0, hits = [], focus = null;
+const view = { lon:24.2, lat:38.3, zoom:1, tilt:.72 };
+
+const age = s => s < 90 ? Math.round(s) + 's' : s < 5400 ? Math.round(s/60) + 'm' : s < 129600 ? Math.round(s/3600) + 'h' : Math.round(s/86400) + 'd';
+const nowS = () => Date.now()/1000 + skew;
+const quakeColor = m => m >= 4 ? '#ff3b5c' : m >= 3 ? '#ffc14d' : '#6ee7f5';
+
+// Tilted flat projection: north goes "away", height goes straight up.
+function scale() { return Math.min(innerWidth/13, innerHeight/(8.5*view.tilt*1.28)) * view.zoom; }
+function project(lon, lat, height = 0) {
+  const s = scale();
+  return [innerWidth/2 - 100 + (lon-view.lon)*s*.78, innerHeight/2 - (lat-view.lat)*s*view.tilt*1.28 + 8 - height*view.zoom];
+}
+
+function outline(ring, drop) {
+  g.beginPath();
+  ring.forEach(([lon, lat], i) => { const [x, y] = project(lon, lat); i ? g.lineTo(x, y+drop) : g.moveTo(x, y+drop); });
+  g.closePath();
+}
+
+function drawLand() {
+  g.lineJoin = 'round';
+  for (const {g:greek, p} of land) if (!greek) {
+    outline(p, 0); g.fillStyle = '#0a0d1a'; g.fill(); g.strokeStyle = '#1a2440'; g.lineWidth = 1; g.stroke();
+  }
+  // Stacked copies give the country some thickness.
+  for (let d = 9; d > 0; d -= 3) for (const {g:greek, p} of land) if (greek) {
+    outline(p, d*view.zoom); g.strokeStyle = 'rgba(255,47,195,.16)'; g.lineWidth = 1; g.stroke();
+  }
+  for (const {g:greek, p} of land) if (greek) {
+    outline(p, 0); g.fillStyle = '#10203a'; g.fill(); g.strokeStyle = 'rgba(110,231,245,.75)'; g.lineWidth = 1; g.stroke();
+  }
+}
+
+function drawGrid() {
+  g.strokeStyle = 'rgba(80,120,200,.09)'; g.lineWidth = 1;
+  const line = (a, b) => { g.beginPath(); g.moveTo(...project(...a)); g.lineTo(...project(...b)); g.stroke(); };
+  for (let lon = 16; lon <= 32; lon++) line([lon, 32], [lon, 44]);
+  for (let lat = 32; lat <= 44; lat++) line([16, lat], [32, lat]);
+}
+
+function drawWeather(list) {
+  g.font = '11px ui-monospace,Menlo,monospace'; g.textAlign = 'center';
+  for (const w of list) {
+    const [x, y] = project(w.lon, w.lat);
+    // The feed gives where the wind comes from; the arrow shows where it goes.
+    const to = (w.dir + 180) * Math.PI/180, len = 8 + Math.min(w.wind, 80)*.35;
+    const dx = Math.sin(to)*len, dy = -Math.cos(to)*len*view.tilt;
+    g.strokeStyle = w.wind >= 39 ? '#ffc14d' : '#9fb4ff'; g.lineWidth = 1.5;
+    g.beginPath(); g.moveTo(x-dx/2, y-dy/2); g.lineTo(x+dx/2, y+dy/2); g.stroke();
+    g.beginPath(); g.arc(x+dx/2, y+dy/2, 2.2, 0, 7); g.fillStyle = g.strokeStyle; g.fill();
+    g.fillStyle = '#c3cdf0'; g.fillText(`${w.name} ${Math.round(w.temp)}°`, x, y + 20);
+    hits.push({x, y, text:`${w.name}\n${w.temp} °C · ${sky(w.code)}\nwind ${w.wind} km/h from ${compass(w.dir)}`});
+  }
+}
+const compass = d => ['N','NE','E','SE','S','SW','W','NW'][Math.round(d/45) % 8];
+const sky = c => c === 0 ? 'clear' : c <= 2 ? 'partly cloudy' : c === 3 ? 'overcast' : c <= 48 ? 'fog' : c <= 67 ? 'rain' : c <= 77 ? 'snow' : c <= 82 ? 'showers' : c <= 86 ? 'snow showers' : 'thunderstorm';
+
+function drawQuakes(list, t) {
+  for (const q of list.slice().reverse()) {
+    const old = t - Date.parse(q.time)/1000;
+    if (old > 86400) continue;
+    const [x, y] = project(q.lon, q.lat), r = 2 + Math.pow(Math.max(q.mag, 0), 1.6), c = quakeColor(q.mag);
+    g.globalAlpha = Math.max(.25, 1 - old/86400);
+    g.strokeStyle = c; g.lineWidth = 1.5;
+    g.beginPath(); g.ellipse(x, y, r, r*view.tilt, 0, 0, 7); g.stroke();
+    g.beginPath(); g.arc(x, y, 2, 0, 7); g.fillStyle = c; g.fill();
+    // Fresh ones, and the one picked in the list, send out rings.
+    if (old < 3600 || q.id === focus) {
+      const k = (performance.now()/1400) % 1;
+      g.globalAlpha = 1 - k;
+      g.beginPath(); g.ellipse(x, y, r + k*34, (r + k*34)*view.tilt, 0, 0, 7); g.stroke();
+    }
+    g.globalAlpha = 1;
+    hits.push({x, y, text:`M ${q.mag.toFixed(1)} · ${q.place}\n${new Date(q.time).toLocaleString()}\n${q.depth == null ? '' : 'depth ' + Math.round(q.depth) + ' km'}`});
+  }
+}
+
+function drawFlights(list, t) {
+  for (const f of list) {
+    // Positions are minutes old between readings, so carry each plane along its heading.
+    const dt = f.seen ? Math.min(Math.max(t - f.seen, 0), 600) : 0;
+    const a = (f.track ?? 0) * Math.PI/180, d = (f.speed ?? 0) * dt;
+    const lat = f.lat + d*Math.cos(a)/111320, lon = f.lon + d*Math.sin(a)/(111320*Math.cos(f.lat*Math.PI/180));
+    const h = 8 + Math.min(f.alt ?? 0, 13000)/220;
+    const [gx, gy] = project(lon, lat), [x, y] = project(lon, lat, h);
+    g.strokeStyle = 'rgba(255,47,195,.28)'; g.lineWidth = 1;
+    g.beginPath(); g.moveTo(gx, gy); g.lineTo(x, y); g.stroke();
+    g.save(); g.translate(x, y); g.scale(1, view.tilt); g.rotate(a);
+    g.fillStyle = '#ff2fc3'; g.beginPath(); g.moveTo(0,-7); g.lineTo(5,6); g.lineTo(0,3); g.lineTo(-5,6); g.closePath(); g.fill(); g.restore();
+    hits.push({x, y, text:`${f.call || f.id} · ${f.country}\n${f.alt == null ? '?' : Math.round(f.alt)} m · ${f.speed == null ? '?' : Math.round(f.speed*3.6)} km/h\n${dt > 30 ? 'position estimated, last seen ' + age(dt) + ' ago' : 'just seen'}`});
+  }
+}
+
+function frame() {
+  const d = devicePixelRatio || 1;
+  if (map.width !== innerWidth*d || map.height !== innerHeight*d) { map.width = innerWidth*d; map.height = innerHeight*d; }
+  g.setTransform(d, 0, 0, d, 0, 0); g.clearRect(0, 0, innerWidth, innerHeight);
+  hits = [];
+  drawGrid(); drawLand();
+  if (state) {
+    const t = nowS();
+    if (show.weather && state.weather.data) drawWeather(state.weather.data);
+    if (show.quakes && state.quakes.data) drawQuakes(state.quakes.data, t);
+    if (show.flights && state.flights.data) drawFlights(state.flights.data, t);
+  }
+  setTimeout(() => requestAnimationFrame(frame), 33);
+}
+
+function el(tag, text, cls) { const e = document.createElement(tag); e.textContent = text; if (cls) e.className = cls; return e; }
+
+function drawPower(p) {
+  const c = $('chart'), x = c.getContext('2d'), d = devicePixelRatio || 1;
+  c.width = c.clientWidth*d; c.height = c.clientHeight*d; x.setTransform(d,0,0,d,0,0);
+  if (!p.data) { $('powerText').textContent = p.error ? 'no data: ' + p.error : 'waiting for ADMIE…'; return; }
+  const h = p.data.hours, max = Math.max(...h), min = Math.min(...h);
+  $('powerText').textContent = `${p.data.day} · peak ${(max/1000).toFixed(1)} GW at ${String(h.indexOf(max)).padStart(2,'0')}:00 · low ${(min/1000).toFixed(1)} GW\nrow: ${p.data.label || 'unnamed'}`;
+  $('powerText').style.whiteSpace = 'pre-line';
+  const w = c.clientWidth, H = c.clientHeight - 12, bw = w/h.length;
+  h.forEach((v, i) => { x.fillStyle = v === max ? '#ff2fc3' : '#2c6f8f'; const bh = H*v/max; x.fillRect(i*bw + 1, H - bh, bw - 2, bh); });
+  x.fillStyle = '#7884a8'; x.font = '10px ui-monospace,Menlo,monospace';
+  [0,6,12,18].forEach(i => x.fillText(String(i).padStart(2,'0'), i*bw, H + 11));
+}
+
+function panels() {
+  const t = nowS(), q = state.quakes.data || [];
+  const day = q.filter(e => t - Date.parse(e.time)/1000 < 86400);
+  const list = $('list'); list.replaceChildren();
+  if (!q.length) list.textContent = state.quakes.error ? 'no data: ' + state.quakes.error : 'waiting…';
+  for (const e of q.slice(0, 40)) {
+    const row = el('div', '', 'row'), mag = el('b', 'M' + e.mag.toFixed(1));
+    mag.style.color = quakeColor(e.mag);
+    row.append(mag, el('span', e.place), el('div', age(Math.max(0, t - Date.parse(e.time)/1000)) + ' ago', 'dim'));
+    row.onclick = () => { focus = e.id; view.lon = e.lon; view.lat = e.lat; view.zoom = Math.max(view.zoom, 2.2); };
+    list.append(row);
+  }
+  drawPower(state.power);
+  const src = $('sources'); src.replaceChildren();
+  for (const [key, name, by] of [['quakes','Earthquakes','EMSC'], ['flights','Flights','OpenSky Network'], ['weather','Weather','Open-Meteo.com'], ['power','Power','ADMIE']]) {
+    const f = state[key];
+    const when = f.at ? 'updated ' + age(Math.max(0, t - f.at)) + ' ago' : 'no data yet';
+    src.append(el('div', `${name} · ${by} · ${state.demo ? 'demo data' : when}`, f.error ? 'bad' : 'dim'));
+    if (f.error) src.append(el('div', '  ' + f.error, 'bad'));
+  }
+  const words = [];
+  if (state.demo) words.push('DEMO DATA');
+  if (q.length) words.push(`${day.length} earthquakes in 24h`);
+  if (day.length) { const big = day.reduce((a, b) => b.mag > a.mag ? b : a); words.push(`strongest M${big.mag.toFixed(1)} ${big.place}`); }
+  if (state.flights.data) words.push(`${state.flights.data.length} aircraft airborne in the map area`);
+  const wx = state.weather.data;
+  if (wx && wx.length) {
+    const gust = wx.reduce((a, b) => b.wind > a.wind ? b : a), hot = wx.reduce((a, b) => b.temp > a.temp ? b : a);
+    words.push(`windiest ${gust.name} ${Math.round(gust.wind)} km/h`, `warmest ${hot.name} ${Math.round(hot.temp)}°`);
+  }
+  const text = words.join('   ///   ') || 'waiting for the first readings…';
+  // Rewriting the line restarts the scroll, so only do it when it changes.
+  if ($('tick').textContent !== text) $('tick').textContent = text;
+  $('clock').textContent = new Date().toLocaleString('en-GB', {timeZone:'Europe/Athens', weekday:'short', day:'numeric', month:'short', hour:'2-digit', minute:'2-digit'}) + ' Athens';
+}
+
+async function poll() {
+  try {
+    const r = await fetch('api/state');
+    state = await r.json();
+    skew = state.now - Date.now()/1000;
+    panels();
+  } catch (e) { $('clock').textContent = 'lost contact with the engine'; }
+  setTimeout(poll, 5000);
+}
+
+for (const b of document.querySelectorAll('[data-l]')) b.onclick = () => { show[b.dataset.l] = b.classList.toggle('on'); };
+$('reset').onclick = () => { Object.assign(view, {lon:24.2, lat:38.3, zoom:1, tilt:.72}); focus = null; };
+
+let drag = null;
+map.onpointerdown = e => { drag = [e.clientX, e.clientY]; map.setPointerCapture(e.pointerId); };
+map.onpointerup = () => drag = null;
+map.onpointermove = e => {
+  const tip = $('tip');
+  if (drag) {
+    const dx = e.clientX - drag[0], dy = e.clientY - drag[1]; drag = [e.clientX, e.clientY];
+    if (e.shiftKey) view.tilt = Math.min(1, Math.max(.35, view.tilt - dy/300));
+    else { view.lon -= dx/(scale()*.78); view.lat += dy/(scale()*view.tilt*1.28); }
+    tip.style.display = 'none'; return;
+  }
+  let best = null, bd = 14;
+  for (const h of hits) { const d = Math.hypot(h.x - e.clientX, h.y - e.clientY); if (d <= bd) { bd = d; best = h; } }
+  tip.style.display = best ? 'block' : 'none';
+  if (best) { tip.textContent = best.text.trim(); tip.style.left = Math.min(e.clientX + 14, innerWidth - 260) + 'px'; tip.style.top = e.clientY + 14 + 'px'; }
+};
+map.onwheel = e => { e.preventDefault(); view.zoom = Math.min(8, Math.max(.6, view.zoom * Math.exp(-e.deltaY/600))); };
+
+fetch('land.json').then(r => r.json()).then(d => { land = d; });
+poll(); frame();
+</script>

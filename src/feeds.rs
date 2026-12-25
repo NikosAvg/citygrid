@@ -1,0 +1,160 @@
+//! Turns each feed's answer into the small JSON the page draws. Nothing here
+//! touches the network, so all of it can be tested.
+
+use serde_json::{json, Value};
+
+/// The box the map covers: south, west, north, east.
+pub const BOUNDS: (f64, f64, f64, f64) = (34.5, 19.0, 42.0, 30.0);
+
+/// Places the weather is read for: name, latitude, longitude.
+pub const CITIES: [(&str, f64, f64); 12] = [
+    ("Athens", 37.98, 23.73),
+    ("Thessaloniki", 40.64, 22.94),
+    ("Corfu", 39.62, 19.92),
+    ("Ioannina", 39.67, 20.85),
+    ("Patras", 38.25, 21.73),
+    ("Kalamata", 37.04, 22.11),
+    ("Volos", 39.36, 22.94),
+    ("Alexandroupoli", 40.85, 25.87),
+    ("Mytilene", 39.10, 26.55),
+    ("Naxos", 37.10, 25.38),
+    ("Heraklion", 35.34, 25.13),
+    ("Rhodes", 36.43, 28.22),
+];
+
+pub fn quake_url() -> String {
+    let (s, w, n, e) = BOUNDS;
+    format!("https://www.seismicportal.eu/fdsnws/event/1/query?format=json&orderby=time&limit=200&minlat={s}&maxlat={n}&minlon={w}&maxlon={e}")
+}
+
+pub fn flight_url() -> String {
+    let (s, w, n, e) = BOUNDS;
+    format!("https://opensky-network.org/api/states/all?lamin={s}&lomin={w}&lamax={n}&lomax={e}")
+}
+
+pub fn weather_url() -> String {
+    let join = |f: fn(&(&str, f64, f64)) -> f64| CITIES.iter().map(|c| f(c).to_string()).collect::<Vec<_>>().join(",");
+    format!(
+        "https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}&current=temperature_2m,wind_speed_10m,wind_direction_10m,weather_code",
+        join(|c| c.1),
+        join(|c| c.2)
+    )
+}
+
+/// EMSC GeoJSON. Property names are matched without regard to case.
+pub fn quakes(body: &str) -> Result<Value, String> {
+    let root: Value = serde_json::from_str(body).map_err(|e| format!("unreadable answer: {e}"))?;
+    let features = root["features"].as_array().ok_or("no earthquake list in the answer")?;
+    let mut out = Vec::new();
+    for feature in features {
+        let Some(props) = feature["properties"].as_object() else { continue };
+        let get = |name: &str| props.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone());
+        let coords = &feature["geometry"]["coordinates"];
+        let lat = get("lat").and_then(|v| v.as_f64()).or_else(|| coords[1].as_f64());
+        let lon = get("lon").and_then(|v| v.as_f64()).or_else(|| coords[0].as_f64());
+        let (Some(lat), Some(lon), Some(mag)) = (lat, lon, get("mag").and_then(|v| v.as_f64())) else { continue };
+        let Some(time) = get("time").and_then(|v| v.as_str().map(str::to_owned)) else { continue };
+        out.push(json!({
+            "id": get("unid").or_else(|| get("source_id")).unwrap_or_else(|| json!(format!("{time}/{lat}/{lon}"))),
+            "time": time,
+            "lat": lat,
+            "lon": lon,
+            "mag": mag,
+            "depth": get("depth").and_then(|v| v.as_f64()),
+            "place": get("flynn_region").and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default(),
+        }));
+    }
+    Ok(Value::Array(out))
+}
+
+/// OpenSky state vectors, which are arrays addressed by position.
+pub fn flights(body: &str) -> Result<Value, String> {
+    let root: Value = serde_json::from_str(body).map_err(|e| format!("unreadable answer: {e}"))?;
+    if !root["time"].is_number() {
+        return Err("no flight list in the answer".into());
+    }
+    let mut out = Vec::new();
+    // An empty sky comes back as `"states": null`.
+    for s in root["states"].as_array().map(Vec::as_slice).unwrap_or_default() {
+        let (Some(lon), Some(lat)) = (s[5].as_f64(), s[6].as_f64()) else { continue };
+        if s[8].as_bool() == Some(true) {
+            continue;
+        }
+        out.push(json!({
+            "id": s[0],
+            "call": s[1].as_str().unwrap_or("").trim(),
+            "country": s[2],
+            "lon": lon,
+            "lat": lat,
+            "alt": s[7].as_f64().or_else(|| s[13].as_f64()),
+            "speed": s[9].as_f64(),
+            "track": s[10].as_f64(),
+            "seen": s[3].as_i64().or_else(|| s[4].as_i64()),
+        }));
+    }
+    Ok(Value::Array(out))
+}
+
+/// Open-Meteo answers with a list, one entry per place, in the order asked.
+pub fn weather(body: &str) -> Result<Value, String> {
+    let root: Value = serde_json::from_str(body).map_err(|e| format!("unreadable answer: {e}"))?;
+    let list = root.as_array().ok_or("no weather list in the answer")?;
+    let out: Vec<Value> = CITIES
+        .iter()
+        .zip(list)
+        .filter(|(_, w)| w["current"]["temperature_2m"].is_number())
+        .map(|((name, lat, lon), w)| {
+            let c = &w["current"];
+            json!({
+                "name": name, "lat": lat, "lon": lon,
+                "temp": c["temperature_2m"],
+                "wind": c["wind_speed_10m"],
+                "dir": c["wind_direction_10m"],
+                "code": c["weather_code"],
+            })
+        })
+        .collect();
+    Ok(Value::Array(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_earthquakes_whatever_the_case_of_the_names() {
+        let body = r#"{"type":"FeatureCollection","features":[
+            {"geometry":{"coordinates":[20.7,38.2,-8]},"properties":{"unid":"a","time":"2026-12-25T01:02:03.0Z","mag":3.1,"depth":8,"flynn_region":"GREECE"}},
+            {"geometry":{"coordinates":[22,37,-5]},"properties":{"Time":"2026-12-25T00:00:00Z","Mag":2.0,"Lat":37.5,"Lon":22.5,"Flynn_region":"X"}},
+            {"geometry":null,"properties":{"time":"2026-12-25T00:00:00Z"}}]}"#;
+        let q = quakes(body).unwrap();
+        assert_eq!(q.as_array().unwrap().len(), 2);
+        assert_eq!(q[0]["lat"], 38.2);
+        assert_eq!(q[1]["lat"], 37.5);
+        assert_eq!(q[1]["place"], "X");
+    }
+
+    #[test]
+    fn reads_flights_and_skips_parked_ones() {
+        let body = r#"{"time":1,"states":[
+            ["abc","AEE1    ","Greece",10,11,23.9,37.9,9000,false,230,45,0,null,9100,null,false,0],
+            ["def","X","Greece",10,11,23.9,37.9,0,true,0,0,0,null,0,null,false,0],
+            ["ghi","Y","Greece",null,11,null,null,0,false,0,0,0,null,0,null,false,0]]}"#;
+        let f = flights(body).unwrap();
+        assert_eq!(f.as_array().unwrap().len(), 1);
+        assert_eq!(f[0]["call"], "AEE1");
+        assert_eq!(f[0]["track"], 45.0);
+        assert!(flights(r#"{"time":1,"states":null}"#).unwrap().as_array().unwrap().is_empty());
+        assert!(flights("<html>").is_err());
+    }
+
+    #[test]
+    fn matches_weather_to_places_in_order() {
+        let body = r#"[{"current":{"temperature_2m":14.5,"wind_speed_10m":20,"wind_direction_10m":90,"weather_code":3}},
+                       {"current":{"temperature_2m":9}}]"#;
+        let w = weather(body).unwrap();
+        assert_eq!(w[0]["name"], "Athens");
+        assert_eq!(w[1]["name"], "Thessaloniki");
+        assert_eq!(w[1]["temp"], 9);
+    }
+}

@@ -1,0 +1,32 @@
+# City Grid
+
+A live control room for Greece: earthquakes, flights, weather and wind, and grid load on one screen.
+
+## Run
+
+    cargo run --release              # in the browser, http://127.0.0.1:7979
+    cargo run --release -- --demo    # made-up data, no connection needed
+
+## Desktop app
+
+    cargo install tauri-cli --version "^2" --locked
+    cd desktop && cargo tauri build
+
+The app appears in `target/release/bundle/`.
+
+## Controls
+
+Drag to move, Shift-drag to tilt, scroll to zoom. Click an earthquake in the list to fly to it.
+
+## Data
+
+| Layer | Source | Asked every | Terms |
+|---|---|---|---|
+| Earthquakes | EMSC (seismicportal.eu) | 1 min | CC BY 4.0 |
+| Flights | OpenSky Network, no account | 8 min, only while open | 400 credits a day, this box costs 2 |
+| Weather | Open-Meteo.com | 15 min | free for non-commercial use, CC BY 4.0 |
+| Grid load | ADMIE daily files | 1 h | yesterday's load, not live |
+
+Aircraft positions between readings are estimated from speed and heading.
+
+Map outline: Natural Earth, via world-atlas. Code: MIT.
